@@ -1,0 +1,13 @@
+{
+  "target_grades": [
+    "G1",
+    "G2",
+    "G3"
+  ],
+  "lead_minutes_before_post": 20,
+  "budget_yen": 10000,
+  "min_ev_pct": 105.0,
+  "max_horse_share": 0.55,
+  "pure_weight": 0.65,
+  "poll_interval_sec": 180
+}
