@@ -372,11 +372,14 @@ def run_autopilot_tick(db: Optional[KeibaDB] = None, cloud_mode: bool = False) -
                 next_stage = "FINAL_PREDICTED" if in_final_win else "PRELIM_PREDICTED"
                 db.mark_autopilot_stage(rid, next_stage)
                 b_cnt = len(gstate["main_bundle"]["bets_df"])
+                is_caution = bool(gstate["main_bundle"].get("is_low_ev_caution", False))
                 tag_lbl = "発走直前自動予測" if in_final_win else "馬体重発表後・クラウド事前自動予測"
-                msg = (
-                    f"{tag_lbl}を実行完了（先行R馬場解析＆最新オッズ反映 / "
-                    f"{'見送り推奨' if gstate['main_bundle']['is_pass'] else f'推奨買い目 {b_cnt}点'}）"
+                bet_status_txt = (
+                    f"推奨買い目 {b_cnt}点 [⚠️低EV・見送り検討アドバイス付]"
+                    if is_caution
+                    else f"推奨買い目 {b_cnt}点"
                 )
+                msg = f"{tag_lbl}を実行完了（先行R馬場解析＆最新オッズ反映 / {bet_status_txt}）"
                 db.add_autopilot_log("AUTO_PREDICT", msg, race_id=rid, race_name=str(task["race_name"]))
                 db.log_pipeline_step(
                     step_name="PRE_RACE_PREDICT",

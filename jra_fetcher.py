@@ -3472,8 +3472,13 @@ def fetch_complete_prediction_dataset(
     race_id: str,
     progress_callback: Optional[Callable[[float, str], None]] = None,
     force_refresh: bool = False,
+    known_horse_ids: Optional[set[str]] = None,
+    known_past_race_ids: Optional[set[str]] = None,
+    known_jockey_names: Optional[set[str]] = None,
+    existing_past_history_df: Optional[pd.DataFrame] = None,
+    skip_sameday_prec: bool = False,
 ) -> Dict[str, Any]:
-    """単一重賞レースの予測用フルデータセットを取得する。"""
+    """単一重賞レースの予測用フルデータセットを取得する（蓄積済みの過去走・騎手データは自動で再取得スキップ可能）。"""
     def _report(p: float, msg: str) -> None:
         if progress_callback is not None:
             progress_callback(p, msg)
@@ -3487,41 +3492,53 @@ def fetch_complete_prediction_dataset(
     target_year = int(target_date[:4])
     sire_lookup = dict(zip(shutsuba_raw_df["horse_id"].astype(str), shutsuba_raw_df["sire"].astype(str)))
 
-    _report(0.35, f"出走登録 {len(shutsuba_raw_df)} 頭の過去キャリア戦績を並列取得しています...")
+    known_h_set = known_horse_ids or set()
+    known_r_set = known_past_race_ids or set()
+    known_j_set = known_jockey_names or set()
+
+    horses_to_fetch = [
+        hrow for _, hrow in shutsuba_raw_df.iterrows() if str(hrow["horse_id"]) not in known_h_set
+    ]
     career_rows: List[Dict[str, Any]] = []
     recent_full_race_ids: set[str] = set()
     career_fn = _fetch_netkeiba_db_horse_career if is_nar else _fetch_single_horse_career
 
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        fut_map = {}
-        for _, hrow in shutsuba_raw_df.iterrows():
-            hid = str(hrow["horse_id"])
-            byear = target_year - int(hrow["age"])
-            fut = ex.submit(
-                career_fn,
-                hid,
-                str(hrow["horse_name"]),
-                str(hrow["sex"]),
-                byear,
-                str(hrow["sire"]),
-                str(hrow["trainer"]),
-                target_date,
-            )
-            fut_map[fut] = hid
+    if horses_to_fetch:
+        _report(0.35, f"未蓄積 {len(horses_to_fetch)}/{len(shutsuba_raw_df)} 頭の過去キャリア戦績を並列取得しています...")
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            fut_map = {}
+            for hrow in horses_to_fetch:
+                hid = str(hrow["horse_id"])
+                byear = target_year - int(hrow["age"])
+                fut = ex.submit(
+                    career_fn,
+                    hid,
+                    str(hrow["horse_name"]),
+                    str(hrow["sex"]),
+                    byear,
+                    str(hrow["sire"]),
+                    str(hrow["trainer"]),
+                    target_date,
+                )
+                fut_map[fut] = hid
 
-        for fut in as_completed(fut_map):
-            try:
-                recs, rec_rids = fut.result()
-                career_rows.extend(recs)
-                for r_code in rec_rids[:2]:
-                    recent_full_race_ids.add(r_code)
-            except Exception:
-                continue
+            for fut in as_completed(fut_map):
+                try:
+                    recs, rec_rids = fut.result()
+                    career_rows.extend(recs)
+                    for r_code in rec_rids[:2]:
+                        recent_full_race_ids.add(r_code)
+                except Exception:
+                    continue
+    else:
+        _report(0.45, "出走馬の過去キャリア戦績はすべて蓄積DBから再利用します...")
 
     full_past_frames: List[pd.DataFrame] = []
-    capped_rids = sorted(recent_full_race_ids, reverse=True)[:16]
+    capped_rids = [
+        r_c for r_c in sorted(recent_full_race_ids, reverse=True)[:16] if str(r_c) not in known_r_set
+    ]
     if capped_rids:
-        _report(0.58, f"直近主要 {len(capped_rids)} レースのフル成績・馬場状態を補完取得しています...")
+        _report(0.58, f"未蓄積の直近主要 {len(capped_rids)} レースのフル成績・馬場状態を補完取得しています...")
         with ThreadPoolExecutor(max_workers=MAX_FETCH_WORKERS) as ex:
             futs = [ex.submit(fetch_full_race_result_by_id, r_c, sire_lookup, False) for r_c in capped_rids]
             for f in as_completed(futs):
@@ -3532,7 +3549,7 @@ def fetch_complete_prediction_dataset(
                 except Exception:
                     continue
 
-    # 出走全騎手の過去騎乗履歴・主な勝鞍を並列取得（勝ち馬タイプ学習＆画面表示用、厳密に race_date < target_date）
+    # 出走全騎手の過去騎乗履歴・主な勝鞍を並列取得（DB蓄積済み騎手はスキップ）
     jockey_recent_rows: List[Dict[str, Any]] = []
     jockey_major_wins_by_name: Dict[str, List[Dict[str, Any]]] = {}
     jockey_recent_rides_by_name: Dict[str, List[Dict[str, Any]]] = {}
@@ -3544,10 +3561,11 @@ def fetch_complete_prediction_dataset(
             jnm_v = str(jrow.get("jockey", "")).strip()
             if jid_v and jnm_v and "未定" not in jnm_v and jid_v not in seen_jids:
                 seen_jids.add(jid_v)
-                unique_jockeys.append((jid_v, jnm_v))
+                if jnm_v not in known_j_set or len(jnm_v) <= 3:
+                    unique_jockeys.append((jid_v, jnm_v))
 
     if unique_jockeys:
-        _report(0.74, f"騎乗予定 {len(unique_jockeys)} 騎手の過去レース・勝ち馬タイプ履歴を並列取得しています...")
+        _report(0.74, f"未蓄積 {len(unique_jockeys)} 騎手の過去レース・勝ち馬タイプ履歴を並列取得しています...")
         canonical_by_jid: Dict[str, str] = {}
         with ThreadPoolExecutor(max_workers=MAX_FETCH_WORKERS) as ex:
             j_futs = {
@@ -3600,36 +3618,49 @@ def fetch_complete_prediction_dataset(
     else:
         past_history_raw_df = pd.DataFrame()
 
-    # 当日馬体重が未発表の場合、各馬自身の直近走馬体重で仮置きしつつ、画面表示用 weight_display には「未発表(前走XXXkg)」を明示
-    if not meta.get("has_measured_weight", False) and not past_history_raw_df.empty:
-        latest_wt_num_map: Dict[str, str] = {}
-        p_sorted = past_history_raw_df.sort_values("race_date")
-        for _, pr in p_sorted.iterrows():
-            m_w = re.search(r"(\d{3})", str(pr.get("horse_weight", "")))
-            if m_w:
-                latest_wt_num_map[str(pr["horse_id"])] = m_w.group(1)
-        if latest_wt_num_map:
-            new_hw: List[str] = []
-            new_wdisp: List[str] = []
-            for _, sr in shutsuba_raw_df.iterrows():
-                hid_s = str(sr["horse_id"])
-                if bool(sr.get("is_weight_measured", False)):
-                    new_hw.append(str(sr["horse_weight"]))
-                    new_wdisp.append(str(sr.get("weight_display", sr["horse_weight"])))
-                elif hid_s in latest_wt_num_map:
-                    pw = latest_wt_num_map[hid_s]
-                    new_hw.append(f"{pw}(0)")
-                    new_wdisp.append(f"未発表 (前走{pw}kg)")
-                else:
-                    new_hw.append(str(sr["horse_weight"]))
-                    new_wdisp.append(str(sr.get("weight_display", "未発表")))
-            shutsuba_raw_df["horse_weight"] = new_hw
-            shutsuba_raw_df["weight_display"] = new_wdisp
+    # 当日馬体重が未発表の場合、各馬自身の直近走馬体重（新規取得＋蓄積DB）で仮置きし、表示には「未発表(前走XXXkg)」を明示
+    if not meta.get("has_measured_weight", False):
+        wt_ref_frames: List[pd.DataFrame] = []
+        if existing_past_history_df is not None and not existing_past_history_df.empty:
+            sub_exist = existing_past_history_df[
+                existing_past_history_df["horse_id"].astype(str).isin(shutsuba_raw_df["horse_id"].astype(str))
+                & (pd.to_datetime(existing_past_history_df["race_date"]).dt.strftime("%Y-%m-%d") < target_date)
+            ][["race_date", "horse_id", "horse_weight"]].copy()
+            if not sub_exist.empty:
+                wt_ref_frames.append(sub_exist)
+        if not past_history_raw_df.empty and {"race_date", "horse_id", "horse_weight"}.issubset(past_history_raw_df.columns):
+            wt_ref_frames.append(past_history_raw_df[["race_date", "horse_id", "horse_weight"]].copy())
 
-    _report(0.88, "同日・同競馬場の先行レース結果（トラックバイアス用）を確認しています...")
-    if is_nar:
+        if wt_ref_frames:
+            wt_ref_df = pd.concat(wt_ref_frames, ignore_index=True)
+            wt_ref_df["race_date_s"] = pd.to_datetime(wt_ref_df["race_date"]).dt.strftime("%Y-%m-%d")
+            latest_wt_num_map: Dict[str, str] = {}
+            for _, pr in wt_ref_df.sort_values("race_date_s").iterrows():
+                m_w = re.search(r"(\d{3})", str(pr.get("horse_weight", "")))
+                if m_w:
+                    latest_wt_num_map[str(pr["horse_id"])] = m_w.group(1)
+            if latest_wt_num_map:
+                new_hw: List[str] = []
+                new_wdisp: List[str] = []
+                for _, sr in shutsuba_raw_df.iterrows():
+                    hid_s = str(sr["horse_id"])
+                    if bool(sr.get("is_weight_measured", False)):
+                        new_hw.append(str(sr["horse_weight"]))
+                        new_wdisp.append(str(sr.get("weight_display", sr["horse_weight"])))
+                    elif hid_s in latest_wt_num_map:
+                        pw = latest_wt_num_map[hid_s]
+                        new_hw.append(f"{pw}(0)")
+                        new_wdisp.append(f"未発表 (前走{pw}kg)")
+                    else:
+                        new_hw.append(str(sr["horse_weight"]))
+                        new_wdisp.append(str(sr.get("weight_display", "未発表")))
+                shutsuba_raw_df["horse_weight"] = new_hw
+                shutsuba_raw_df["weight_display"] = new_wdisp
+
+    if is_nar or skip_sameday_prec:
         sameday_prec_raw_df = pd.DataFrame()
     else:
+        _report(0.88, "同日・同競馬場の先行レース結果（トラックバイアス用）を確認しています...")
         sameday_prec_raw_df = fetch_sameday_preceding_races(
             kaisai_id_8=id10[:8],
             target_race_no=int(meta["race_no"]),
@@ -3645,6 +3676,7 @@ def fetch_complete_prediction_dataset(
         "sameday_prec_raw_df": sameday_prec_raw_df,
         "jockey_major_wins_by_name": jockey_major_wins_by_name,
         "jockey_recent_rides_by_name": jockey_recent_rides_by_name,
+        "reused_horses_count": len(shutsuba_raw_df) - len(horses_to_fetch),
     }
 
 
@@ -3661,10 +3693,11 @@ def sync_full_gameday_pipeline(
     force_refresh: bool = True,
     progress_callback: Optional[Callable[[float, str], None]] = None,
     race_meta_hint: Optional[Dict[str, Any]] = None,
+    existing_snapshot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    【ワンクリック最新同期オーケストレーター】
-    1. メインGⅠ（または指定重賞）と同日・同競馬場の全1R〜12Rの出馬表・5走過去走・確定結果を一括最新取得
+    【ワンクリック最新同期オーケストレーター（差分補完対応）】
+    1. メイン重賞と同日・同競馬場の1R〜12Rについて、DB蓄積済みの過去走・騎手履歴・確定済先行Rを再利用しつつ不足分・最新情報のみを高速取得
     2. 1R〜12Rすべてを時系列順に予測し、確定済レースは実結果と照合して馬場状態・馬場異変（「あれ？」）を検知
     3. ネットから会場馬場情報・クッション値・レース最新ニュースを自動収集
     4. メイン重賞の予測＆推奨買い目を保存し、既に結果が確定していれば自動で払戻精算・外れ要因分析・学習DB登録まで完了！
@@ -3688,10 +3721,56 @@ def sync_full_gameday_pipeline(
     kaisai_8 = main_id10[:8]
     main_rno = int(main_id12[-2:])
 
-    # 1. メインレースの詳細データセット取得（特別登録すら未解禁なら優雅に案内レスポンスを返す）
-    _report(0.12, "メイン重賞の出馬表・最新オッズ・出走全頭の全キャリア過去走を取得中...")
+    if existing_snapshot is None:
+        existing_snapshot = db.get_race_shutsuba_snapshot(main_id12)
+    is_incremental = existing_snapshot is not None and not existing_snapshot["shutsuba_raw_df"].empty
+
+    pre_db_history = db.load_all_results()
+    pre_jockey_wins = db.get_jockey_major_wins_map()
+
+    known_past_race_ids: set[str] = set()
+    known_horse_ids: set[str] = set()
+    known_jockey_names: set[str] = set()
+    if not pre_db_history.empty:
+        fin_sub = pre_db_history[pre_db_history["finish_pos"].notna()]
+        if not fin_sub.empty:
+            r_cnts = fin_sub.groupby("race_id")["horse_no"].count()
+            for rk_v, cnt_v in r_cnts.items():
+                if int(cnt_v) >= 5:
+                    rk_s = str(rk_v)
+                    known_past_race_ids.add(rk_s)
+                    if len(rk_s) == 10 and rk_s.isdigit():
+                        known_past_race_ids.add("20" + rk_s)
+                    elif len(rk_s) == 12 and rk_s.startswith("20"):
+                        known_past_race_ids.add(rk_s[2:])
+
+            if is_incremental and "horse_id" in existing_snapshot["shutsuba_raw_df"].columns:
+                prev_hids = set(existing_snapshot["shutsuba_raw_df"]["horse_id"].astype(str))
+                db_hids = set(fin_sub["horse_id"].astype(str))
+                known_horse_ids = prev_hids & db_hids
+
+            j_cnts = fin_sub.groupby("jockey")["horse_no"].count()
+            for jn_k, j_c in j_cnts.items():
+                if int(j_c) >= 3 and str(jn_k) in pre_jockey_wins:
+                    known_jockey_names.add(str(jn_k))
+
+    # 1. メインレースの詳細データセット取得（蓄積済み過去走・騎手は自動再利用、未解禁なら案内レスポンス返却）
+    _report(
+        0.12,
+        "最新オッズ・馬体重・馬場状態を確認し差分データを補完中..."
+        if is_incremental
+        else "出馬表・最新オッズ・未蓄積の出走馬過去走を取得中...",
+    )
     try:
-        main_pkg = fetch_complete_prediction_dataset(main_id12, force_refresh=force_refresh)
+        main_pkg = fetch_complete_prediction_dataset(
+            main_id12,
+            force_refresh=force_refresh,
+            known_horse_ids=known_horse_ids,
+            known_past_race_ids=known_past_race_ids,
+            known_jockey_names=known_jockey_names,
+            existing_past_history_df=pre_db_history,
+            skip_sameday_prec=True,
+        )
     except RaceNotYetPublishedError as unpub_err:
         hint = race_meta_hint or {}
         fallback_meta = {
@@ -3724,6 +3803,9 @@ def sync_full_gameday_pipeline(
         _report(1.0, "未解禁レースの解禁スケジュールを確認しました")
         return {
             "synced_at": now_jst().strftime("%Y-%m-%d %H:%M:%S"),
+            "data_origin": "unreleased_schedule",
+            "sync_mode": "unreleased",
+            "sync_status_summary": "⏳ 特別登録・出馬表が未解禁のため解禁スケジュールを表示しています",
             "is_unreleased_entry": True,
             "main_meta": fallback_meta,
             "main_bundle": None,
@@ -3744,8 +3826,8 @@ def sync_full_gameday_pipeline(
     venue = str(main_meta["venue"])
     main_surface = str(main_meta["surface"])
 
-    # 2. 当日同会場の 1R〜12R 一覧を確認して全レースの出馬表・5走履歴・確定結果を並列取得
-    _report(0.35, f"{venue}競馬場 当日全レース（1R〜12R）の出馬表・過去5走・確定結果を一括取得中...")
+    # 2. 当日同会場の 1R〜12R 一覧を確認し、DB未収録分のみを差分取得
+    _report(0.35, f"{venue}競馬場 当日レース状況を確認し不足分・最新結果を取得中...")
     day_rnos: List[int] = [main_rno]
     finished_rnos: set[int] = set()
     if is_nar:
@@ -3782,27 +3864,71 @@ def sync_full_gameday_pipeline(
     def _make_day_rid12(rn_val: int) -> str:
         return f"{main_id12[:10]}{rn_val:02d}" if is_nar else f"20{kaisai_8}{rn_val:02d}"
 
-    # 各レースの出馬表、5走馬柱、確定結果（終了分）を並列取得
     undercard_shutsuba: Dict[int, Tuple[pd.DataFrame, Dict[str, Any]]] = {
         main_rno: (main_pkg["shutsuba_raw_df"], main_meta)
     }
     undercard_results: Dict[int, Tuple[pd.DataFrame, Dict[str, Any]]] = {}
     past5_records: List[Dict[str, Any]] = []
 
-    other_rnos = [rn for rn in day_rnos if rn != main_rno]
+    # すでにDBに確定結果が蓄積済みの当日他レースはDBから即座に復元し、再スクレイピングを回避
+    reused_sameday_rnos: set[int] = set()
+    if not pre_db_history.empty:
+        for rn in day_rnos:
+            if rn == main_rno:
+                continue
+            rid12_rn = _make_day_rid12(rn)
+            rid10_rn = rid12_rn[2:] if rid12_rn.startswith("20") else rid12_rn
+            sub_db = pre_db_history[
+                pre_db_history["race_id"].astype(str).isin([rid12_rn, rid10_rn])
+                & pre_db_history["finish_pos"].notna()
+            ].copy()
+            if len(sub_db) >= 5:
+                sub_db["race_id"] = rid12_rn
+                r0_u = sub_db.iloc[0]
+                u_meta = {
+                    "race_id": rid12_rn,
+                    "race_date": str(r0_u["race_date"])[:10],
+                    "post_time": str(r0_u.get("post_time") or ""),
+                    "venue": str(r0_u["venue"]),
+                    "race_no": int(rn),
+                    "race_name": str(r0_u["race_name"]),
+                    "grade": str(r0_u["grade"]),
+                    "surface": str(r0_u["surface"]),
+                    "distance": int(r0_u["distance"]),
+                    "track_condition": str(r0_u["track_condition"] or "良"),
+                    "weather": "-",
+                    "is_obstacle": str(r0_u["surface"]) == "障害",
+                }
+                f_ord = dict(zip(sub_db["horse_no"].astype(int), sub_db["finish_pos"].astype(int)))
+                undercard_shutsuba[rn] = (sub_db.copy(), u_meta)
+                undercard_results[rn] = (
+                    sub_db.copy(),
+                    {"meta": u_meta, "finish_order_map": f_ord, "payouts_per_100": {}},
+                )
+                reused_sameday_rnos.add(rn)
+
+    other_rnos_to_fetch = [rn for rn in day_rnos if rn != main_rno and rn not in reused_sameday_rnos]
+    res_rnos_to_fetch = [
+        rn for rn in day_rnos if (rn in finished_rnos or rn == main_rno) and rn not in reused_sameday_rnos
+    ]
+
     with ThreadPoolExecutor(max_workers=8) as ex:
         fut_sh = {
             ex.submit(fetch_target_shutsuba, _make_day_rid12(rn), force_refresh): rn
-            for rn in other_rnos
+            for rn in other_rnos_to_fetch
         }
-        fut_p5 = {
-            ex.submit(fetch_past5_from_shutuba_past_page, _make_day_rid12(rn), target_date): rn
-            for rn in other_rnos
-        }
+        # 初回同期時のみ他レースの5走馬柱を取得（差分更新時は既にDB蓄積済みのためスキップして高速化）
+        fut_p5 = (
+            {}
+            if is_incremental
+            else {
+                ex.submit(fetch_past5_from_shutuba_past_page, _make_day_rid12(rn), target_date): rn
+                for rn in other_rnos_to_fetch
+            }
+        )
         fut_res = {
             ex.submit(fetch_full_race_result_by_id, _make_day_rid12(rn), None, force_refresh): rn
-            for rn in day_rnos
-            if (rn in finished_rnos or rn == main_rno)
+            for rn in res_rnos_to_fetch
         }
 
         for f, rn in fut_sh.items():
@@ -4034,13 +4160,58 @@ def sync_full_gameday_pipeline(
             main_bundle["horse_table"][col_extra] = (
                 main_bundle["horse_table"]["horse_no"].astype(int).map(mp)
             )
+    # 差分更新か新規取得かに応じて具体的な更新項目ステータスを構成
+    updated_items: List[str] = []
+    if is_incremental and existing_snapshot is not None:
+        prev_meta = existing_snapshot.get("meta") or {}
+        prev_sh = existing_snapshot.get("shutsuba_raw_df")
+        if bool(prev_meta.get("is_pre_draw")) and not bool(main_meta.get("is_pre_draw")):
+            updated_items.append("確定枠順")
+        if not bool(prev_meta.get("has_measured_weight")) and bool(main_meta.get("has_measured_weight")):
+            updated_items.append("当日馬体重")
+        if (
+            str(prev_meta.get("raw_track_condition", "")) != str(main_meta.get("raw_track_condition", ""))
+            or str(prev_meta.get("weather", "")) != str(main_meta.get("weather", ""))
+        ):
+            updated_items.append("馬場状態・天候")
+        odds_changed = str(prev_meta.get("odds_source", "")) != str(main_meta.get("odds_source", ""))
+        if not odds_changed and isinstance(prev_sh, pd.DataFrame) and not prev_sh.empty:
+            if "win_odds" in prev_sh.columns and "win_odds" in raw_main_sh.columns and len(prev_sh) == len(raw_main_sh):
+                p_od = pd.to_numeric(prev_sh.sort_values("horse_no")["win_odds"], errors="coerce").fillna(0.0).to_numpy()
+                n_od = pd.to_numeric(raw_main_sh.sort_values("horse_no")["win_odds"], errors="coerce").fillna(0.0).to_numpy()
+                if float(np.max(np.abs(p_od - n_od))) >= 0.1:
+                    odds_changed = True
+        if odds_changed:
+            updated_items.append("最新オッズ")
+        prev_done_prec = sum(
+            1
+            for c_prev in (existing_snapshot.get("day_race_cards") or [])
+            if c_prev.get("is_finished") and int(c_prev.get("race_no", 99)) < main_rno
+        )
+        now_done_prec = len([c for c in day_race_cards if c["is_finished"] and c["race_no"] < main_rno])
+        if now_done_prec > prev_done_prec:
+            updated_items.append(f"先行R結果({now_done_prec}R)")
+        if main_rno in undercard_results:
+            updated_items.append("確定着順")
+        if not updated_items:
+            updated_items.append("最新オッズ・出馬表状態")
+
+        sync_mode = "incremental_updated"
+        upd_joined = "・".join(updated_items)
+        origin_label = f"🔄 最新データ（{upd_joined}）を自動取得・更新（過去走は蓄積DBを再利用）"
+        sync_status_summary = f"最新データ（{upd_joined}）を自動取得・DB更新しました（過去走履歴は蓄積DBを再利用）"
+    else:
+        sync_mode = "full_fetched"
+        origin_label = "🌐 未取得データをWebから自動取得 ＆ ローカルDBへ永続蓄積済"
+        sync_status_summary = "未取得レースのデータを自動取得してDBに補完・蓄積しました"
+
     main_bundle["web_fetch_meta"] = {
         "is_pre_draw": main_meta.get("is_pre_draw", False),
         "odds_source": main_meta.get("odds_source", ""),
         "past_runs_fetched": len(main_pkg["past_history_raw_df"]),
         "past_races_fetched": int(main_pkg["past_history_raw_df"]["race_id"].nunique()) if not main_pkg["past_history_raw_df"].empty else 0,
         "sameday_races_fetched": len([c for c in day_race_cards if c["is_finished"] and c["race_no"] < main_rno]),
-        "data_origin": "🌐 Webから最新取得 ＆ ローカルDBへ永続蓄積済",
+        "data_origin": origin_label,
     }
 
     # 取得した騎手の主な1着勝鞍および出馬表スナップショットをローカルDBへ永続蓄積（次回以降の即時呼び起こし用）
@@ -4156,7 +4327,9 @@ def sync_full_gameday_pipeline(
     _report(1.0, "最新状態への自動更新・DB蓄積が完了しました！")
     return {
         "synced_at": synced_ts,
-        "data_origin": "web_synced_and_saved",
+        "data_origin": "incremental_updated" if is_incremental else "web_synced_and_saved",
+        "sync_mode": sync_mode,
+        "sync_status_summary": sync_status_summary,
         "is_unreleased_entry": False,
         "main_meta": main_meta,
         "main_bundle": main_bundle,
@@ -4474,6 +4647,8 @@ def recall_and_predict_from_local_db(
     return {
         "synced_at": f"{orig_synced_at} (DB即時呼出)",
         "data_origin": "local_db_recalled",
+        "sync_mode": "db_reused",
+        "sync_status_summary": f"蓄積DBを使用しました（Web再取得なし ／ 保存日時: {str(orig_synced_at)[:16]}）",
         "is_unreleased_entry": False,
         "main_meta": main_meta,
         "main_bundle": main_bundle,
@@ -4484,6 +4659,207 @@ def recall_and_predict_from_local_db(
         "auto_review_result": auto_review_result,
         "horse_jockey_profiles": horse_jockey_profiles,
     }
+
+
+def smart_sync_or_recall_and_predict(
+    main_race_id: str,
+    db: Any,
+    mdl: Any,
+    pure_weight: float = 0.45,
+    odds_mode: str = "integrated",
+    total_budget: int = 10000,
+    min_ev_pct: float = 105.0,
+    max_horse_share: float = 0.55,
+    allowed_ticket_types: Optional[List[str]] = None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+    race_meta_hint: Optional[Dict[str, Any]] = None,
+    prefer_db_only: bool = False,
+) -> Dict[str, Any]:
+    """
+    「予測する」ボタン一本化用のスマート自動判定パイプライン。
+      - 蓄積DBに確定済みデータまたは直近の最新出馬表がある場合: 無駄な再スクレイピングをせず蓄積DBを即座に再利用して推論。
+      - 未登録レース、または発走前の最新オッズ・馬体重・枠順・馬場状態・先行レース結果等の更新が必要な場合:
+        不足分・更新分だけを自動で差分取得してDBに補完したうえで予測を実行。
+    """
+    main_id10, main_id12 = _to_id10_and_id12(main_race_id)
+    if _is_nar_race_id(main_id12) and not db.has_saved_race_data(main_id12):
+        try:
+            main_id12 = _resolve_nar_race_id(
+                main_id12,
+                race_name_hint=str((race_meta_hint or {}).get("race_name", "")),
+                force_refresh=False,
+            )
+            main_id10 = main_id12[2:]
+        except Exception:
+            pass
+
+    snap = db.get_race_shutsuba_snapshot(main_id12)
+    existing_rev = db.get_race_review(main_id12)
+    has_saved = (snap is not None and not snap["shutsuba_raw_df"].empty) or db.has_saved_race_data(main_id12)
+
+    # 1. パラメータ（予算・期待値基準・モデル比重・オッズモード）変更のみの即時再計算はDB再利用を最優先
+    if prefer_db_only and has_saved:
+        recalled = recall_and_predict_from_local_db(
+            main_race_id=main_id12,
+            db=db,
+            mdl=mdl,
+            pure_weight=pure_weight,
+            odds_mode=odds_mode,
+            total_budget=total_budget,
+            min_ev_pct=min_ev_pct,
+            max_horse_share=max_horse_share,
+            allowed_ticket_types=allowed_ticket_types,
+            progress_callback=progress_callback,
+        )
+        if recalled is not None:
+            return recalled
+
+    # 2. DBにまだ該当レースが存在しない場合は自動でフル取得＆DB蓄積して予測
+    if not has_saved:
+        return sync_full_gameday_pipeline(
+            main_race_id=main_id12,
+            db=db,
+            mdl=mdl,
+            pure_weight=pure_weight,
+            odds_mode=odds_mode,
+            total_budget=total_budget,
+            min_ev_pct=min_ev_pct,
+            max_horse_share=max_horse_share,
+            allowed_ticket_types=allowed_ticket_types,
+            force_refresh=True,
+            progress_callback=progress_callback,
+            race_meta_hint=race_meta_hint,
+            existing_snapshot=None,
+        )
+
+    # 3. DBに既にデータがある場合: 確定済みの過去レースか、または最新化（オッズ・馬体重・馬場等）が不要かを判定
+    is_confirmed_in_db = existing_rev is not None
+    if not is_confirmed_in_db:
+        try:
+            with db._lock, db._connect() as conn:
+                c_fin = conn.execute(
+                    "SELECT COUNT(*) FROM race_results WHERE race_id IN (?, ?) AND finish_pos IS NOT NULL",
+                    [main_id12, main_id10],
+                ).fetchone()[0]
+                is_confirmed_in_db = int(c_fin or 0) >= 5
+        except Exception:
+            pass
+
+    if is_confirmed_in_db:
+        recalled = recall_and_predict_from_local_db(
+            main_race_id=main_id12,
+            db=db,
+            mdl=mdl,
+            pure_weight=pure_weight,
+            odds_mode=odds_mode,
+            total_budget=total_budget,
+            min_ev_pct=min_ev_pct,
+            max_horse_share=max_horse_share,
+            allowed_ticket_types=allowed_ticket_types,
+            progress_callback=progress_callback,
+        )
+        if recalled is not None:
+            return recalled
+
+    # 未確定レースでスナップショットがある場合、最新オッズ・馬体重・枠順・馬場状態・結果確定の更新要否を判定
+    needs_refresh = True
+    if snap is not None and not snap["shutsuba_raw_df"].empty:
+        meta = snap.get("meta") or {}
+        now_dt = now_jst()
+        synced_str = str(snap.get("synced_at") or "")[:19]
+        try:
+            synced_dt = datetime.strptime(synced_str, "%Y-%m-%d %H:%M:%S")
+            age_sec = max(0.0, (now_dt - synced_dt).total_seconds())
+        except Exception:
+            age_sec = 999999.0
+
+        r_date_s = str(meta.get("race_date") or (race_meta_hint or {}).get("race_date") or "")[:10]
+        post_hm = str(meta.get("post_time") or "15:40")[:5]
+        try:
+            post_dt = datetime.strptime(f"{r_date_s} {post_hm}", "%Y-%m-%d %H:%M")
+        except Exception:
+            post_dt = now_dt + timedelta(hours=3)
+
+        days_until = (post_dt.date() - now_dt.date()).days
+        needs_refresh = False
+
+        if now_dt >= post_dt:
+            # 発走時刻経過後で結果がDB未登録なら結果確定・最終オッズ確認のため更新（直近2分以内取得済なら再利用）
+            if age_sec >= 120.0:
+                needs_refresh = True
+        elif days_until <= 0:
+            # レース当日（発走前）: 馬体重未測定（発走75分前以降）、馬場未発表、またはオッズ・先行R更新時間経過時のみ差分更新
+            if now_dt >= post_dt - timedelta(minutes=75) and not bool(meta.get("has_measured_weight")) and age_sec >= 60.0:
+                needs_refresh = True
+            elif str(meta.get("raw_track_condition") or "未発表") in ("未発表", "", "-") and now_dt.hour >= 8 and age_sec >= 120.0:
+                needs_refresh = True
+            elif now_dt >= post_dt - timedelta(hours=2) and age_sec >= 180.0:
+                needs_refresh = True
+            elif age_sec >= 600.0:
+                needs_refresh = True
+        elif days_until == 1:
+            # 前日: 枠順未確定／オッズ未発売（5分経過）または前日発売オッズ更新（30分経過）
+            if (bool(meta.get("is_pre_draw")) or "未発売" in str(meta.get("odds_source", ""))) and age_sec >= 300.0:
+                needs_refresh = True
+            elif age_sec >= 1800.0:
+                needs_refresh = True
+        else:
+            # 2日以上前: 枠順未確定で1時間以上経過、または前回取得から2時間以上経過した場合のみ確認
+            if bool(meta.get("is_pre_draw")) and age_sec >= 3600.0:
+                needs_refresh = True
+            elif age_sec >= 7200.0:
+                needs_refresh = True
+
+    if not needs_refresh:
+        recalled = recall_and_predict_from_local_db(
+            main_race_id=main_id12,
+            db=db,
+            mdl=mdl,
+            pure_weight=pure_weight,
+            odds_mode=odds_mode,
+            total_budget=total_budget,
+            min_ev_pct=min_ev_pct,
+            max_horse_share=max_horse_share,
+            allowed_ticket_types=allowed_ticket_types,
+            progress_callback=progress_callback,
+        )
+        if recalled is not None:
+            return recalled
+
+    # 4. 差分・最新データの自動取得を実行（万一オフライン等でWeb接続失敗時は既存DBデータへ安全にフォールバック）
+    try:
+        return sync_full_gameday_pipeline(
+            main_race_id=main_id12,
+            db=db,
+            mdl=mdl,
+            pure_weight=pure_weight,
+            odds_mode=odds_mode,
+            total_budget=total_budget,
+            min_ev_pct=min_ev_pct,
+            max_horse_share=max_horse_share,
+            allowed_ticket_types=allowed_ticket_types,
+            force_refresh=True,
+            progress_callback=progress_callback,
+            race_meta_hint=race_meta_hint,
+            existing_snapshot=snap,
+        )
+    except Exception:
+        recalled_fb = recall_and_predict_from_local_db(
+            main_race_id=main_id12,
+            db=db,
+            mdl=mdl,
+            pure_weight=pure_weight,
+            odds_mode=odds_mode,
+            total_budget=total_budget,
+            min_ev_pct=min_ev_pct,
+            max_horse_share=max_horse_share,
+            allowed_ticket_types=allowed_ticket_types,
+            progress_callback=progress_callback,
+        )
+        if recalled_fb is not None:
+            recalled_fb["sync_status_summary"] = "蓄積DBを使用しました（Web最新確認スキップ・保存済みデータを再利用）"
+            return recalled_fb
+        raise
 
 
 def collect_and_learn_unpredicted_races(
