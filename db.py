@@ -54,6 +54,64 @@ DEFAULT_DB_PATH = BASE_DIR / "data" / "keiba.duckdb"
 DEFAULT_PARQUET_PATH = BASE_DIR / "data" / "race_results.parquet"
 DEFAULT_COLUMN_MAP_PATH = BASE_DIR / "column_map.json"
 
+KEIBA_AI_VER_RE = re.compile(r"^keibaAI_(\d+)\.(\d+)\.(\d+)$")
+
+
+def parse_keiba_ai_version(ver_str: Any) -> Optional[Tuple[int, int, int]]:
+    """'keibaAI_0.0.1' -> (0, 0, 1) のタプルに変換する。形式外は None を返す。"""
+    if not ver_str:
+        return None
+    m = KEIBA_AI_VER_RE.match(str(ver_str).strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def increment_keiba_ai_version(cur_ver: Optional[Tuple[int, int, int]]) -> str:
+    """
+    keibaAI_X.X.X のバージョン番号を1段階進める。
+    初回は keibaAI_0.0.1、以降は 0.0.2 -> ... -> 0.0.9 -> 0.1.0 -> ... -> 1.0.0 と単調増加する。
+    """
+    if cur_ver is None:
+        return "keibaAI_0.0.1"
+    maj, minr, pat = int(cur_ver[0]), int(cur_ver[1]), int(cur_ver[2])
+    pat += 1
+    if pat >= 10:
+        minr += pat // 10
+        pat = pat % 10
+    if minr >= 10:
+        maj += minr // 10
+        minr = minr % 10
+    return f"keibaAI_{maj}.{minr}.{pat}"
+
+
+def _clean_horse_name_for_match(raw_name: Any) -> str:
+    """'①クロワデュノール' や '(20)リカンカブール' から純粋な馬名 'クロワデュノール' を抽出する。"""
+    s = str(raw_name or "").strip()
+    s = re.sub(r"^[①-⑳⓪-⓿]\s*", "", s)
+    s = re.sub(r"^[\(（]\s*\d+\s*[\)）]\s*", "", s)
+    s = re.sub(r"^\d{1,2}\s*番?\s+", "", s)
+    s = re.sub(r"\s+", "", s)
+    return s
+
+
+def extract_horse_names_from_selection(selection_names: Any) -> List[str]:
+    """'⑥フィンガー - ⑦セラフィックコール' から ['フィンガー', 'セラフィックコール'] を抽出する。"""
+    raw = str(selection_names or "").strip()
+    if not raw or raw == "-" or "見送り" in raw:
+        return []
+    parts = re.split(r"\s+[-－―／/→]\s+|\s*,\s*", raw)
+    if len(parts) == 1 and re.search(r"[①-⑳]|\(\d+\)", raw):
+        # スペース無し '⑥フィンガー-⑦セラフィックコール' のような表記にも対応
+        parts = re.split(r"(?=[①-⑳]|\(\d+\))", raw)
+        parts = [re.sub(r"[-－―／/→,\s]+$", "", p).strip() for p in parts if p.strip()]
+    out: List[str] = []
+    for p in parts:
+        cn = _clean_horse_name_for_match(p)
+        if cn:
+            out.append(cn)
+    return out
+
 RACE_RESULTS_COLUMNS = [
     "race_id",
     "race_date",
@@ -1431,50 +1489,117 @@ class KeibaDB:
         stake: int,
         top3_nos: Tuple[int, int, int],
         payouts_per_100: Dict[str, Any],
+        selection_names: Optional[str] = None,
+        confirmed_name_to_no: Optional[Dict[str, int]] = None,
+        confirmed_no_to_pos: Optional[Dict[int, int]] = None,
+        field_size: int = 16,
     ) -> Tuple[int, int]:
-        """確定着順(1〜3着)と100円あたり払戻金辞書から各買い目の的中・払戻額を判定する。"""
+        """
+        確定着順(1〜3着)と100円あたり払戻金辞書から各買い目の的中・払戻額を厳密判定する。
+        ※ 枠順確定前(仮馬番)に保存された買い目でも誤的中が起きないよう、confirmed_name_to_no が与えられた場合は
+           selection_names の馬名から実際の確定馬番へ解決して照合する。
+        ※ 7頭立て以下の複勝2着払い制限および払戻金0円(不成立/欠損)時の誤的中防止を厳格適用する。
+        """
         if stake <= 0 or ticket_type == "見送り(ケン)":
             return 0, 0
-        n1, n2, n3 = top3_nos
-        nums = [int(x) for x in re.findall(r"\d+", str(selection_nos))]
+        n1, n2, n3 = int(top3_nos[0]), int(top3_nos[1]), int(top3_nos[2])
+
+        nums: List[int] = []
+        if selection_names and confirmed_name_to_no and len(confirmed_name_to_no) >= 3:
+            named_list = extract_horse_names_from_selection(selection_names)
+            if named_list:
+                resolved_nums: List[int] = []
+                for nm in named_list:
+                    if nm not in confirmed_name_to_no:
+                        # 取消・除外または該当馬不在の場合は絶対に他馬の馬番で誤的中させない
+                        return 0, 0
+                    resolved_nums.append(int(confirmed_name_to_no[nm]))
+                nums = resolved_nums
+
+        if not nums:
+            nums = [int(x) for x in re.findall(r"\d+", str(selection_nos))]
         if not nums:
             return 0, 0
 
+        def _is_within_pos(h_no: int, max_pos: int) -> bool:
+            if confirmed_no_to_pos and h_no in confirmed_no_to_pos:
+                p_v = int(confirmed_no_to_pos[h_no])
+                return 1 <= p_v <= max_pos
+            if max_pos == 1:
+                return h_no == n1 and n1 > 0
+            if max_pos == 2:
+                return h_no in {x for x in (n1, n2) if x > 0}
+            return h_no in {x for x in (n1, n2, n3) if x > 0}
+
         unit = stake // 100
+        if unit <= 0:
+            return 0, 0
+
         if ticket_type == "単勝":
-            if nums[0] == n1:
-                pay100 = float(payouts_per_100.get("win", 0))
-                return 1, int(round(unit * pay100))
+            if len(nums) != 1:
+                return 0, 0
+            if _is_within_pos(nums[0], 1):
+                raw_w = payouts_per_100.get("win", 0)
+                if isinstance(raw_w, dict):
+                    pay100 = float(raw_w.get(str(nums[0]), raw_w.get(nums[0], 0)) or 0)
+                else:
+                    pay100 = float(raw_w or 0)
+                if pay100 > 0:
+                    return 1, int(round(unit * pay100))
             return 0, 0
 
         if ticket_type == "複勝":
-            place_map: Dict[str, float] = payouts_per_100.get("place", {})
-            h_key = str(nums[0])
-            if nums[0] in (n1, n2, n3):
-                pay100 = float(place_map.get(h_key, place_map.get(nums[0], 0)))
-                return 1, int(round(unit * pay100))
+            if len(nums) != 1 or field_size <= 4:
+                return 0, 0
+            place_limit = 2 if field_size <= 7 else 3
+            if _is_within_pos(nums[0], place_limit):
+                place_map: Dict[str, Any] = payouts_per_100.get("place", {}) or {}
+                h_key = str(nums[0])
+                pay100 = float(place_map.get(h_key, place_map.get(nums[0], 0)) or 0)
+                if pay100 > 0:
+                    return 1, int(round(unit * pay100))
             return 0, 0
 
-        if ticket_type == "馬連" and len(nums) == 2:
-            if set(nums) == {n1, n2}:
-                pay100 = float(payouts_per_100.get("quinella", 0))
-                return 1, int(round(unit * pay100))
+        if ticket_type == "馬連":
+            uniq = sorted(set(nums))
+            if len(uniq) != 2:
+                return 0, 0
+            if _is_within_pos(uniq[0], 2) and _is_within_pos(uniq[1], 2):
+                raw_q = payouts_per_100.get("quinella", 0)
+                if isinstance(raw_q, dict):
+                    q_key = f"{uniq[0]}-{uniq[1]}"
+                    pay100 = float(raw_q.get(q_key, 0) or 0)
+                else:
+                    pay100 = float(raw_q or 0)
+                if pay100 > 0:
+                    return 1, int(round(unit * pay100))
             return 0, 0
 
-        if ticket_type == "ワイド" and len(nums) == 2:
-            s_pair = tuple(sorted(nums))
-            pair_key = f"{s_pair[0]}-{s_pair[1]}"
-            top3_set = {n1, n2, n3}
-            if set(nums).issubset(top3_set):
-                wide_map: Dict[str, float] = payouts_per_100.get("wide", {})
-                pay100 = float(wide_map.get(pair_key, 0))
-                return 1, int(round(unit * pay100))
+        if ticket_type == "ワイド":
+            uniq = sorted(set(nums))
+            if len(uniq) != 2:
+                return 0, 0
+            if _is_within_pos(uniq[0], 3) and _is_within_pos(uniq[1], 3):
+                pair_key = f"{uniq[0]}-{uniq[1]}"
+                wide_map: Dict[str, Any] = payouts_per_100.get("wide", {}) or {}
+                pay100 = float(wide_map.get(pair_key, 0) or 0)
+                if pay100 > 0:
+                    return 1, int(round(unit * pay100))
             return 0, 0
 
-        if ticket_type == "三連複" and len(nums) == 3:
-            if set(nums) == {n1, n2, n3}:
-                pay100 = float(payouts_per_100.get("trio", 0))
-                return 1, int(round(unit * pay100))
+        if ticket_type == "三連複":
+            uniq = sorted(set(nums))
+            if len(uniq) != 3:
+                return 0, 0
+            if _is_within_pos(uniq[0], 3) and _is_within_pos(uniq[1], 3) and _is_within_pos(uniq[2], 3):
+                raw_t = payouts_per_100.get("trio", 0)
+                if isinstance(raw_t, dict):
+                    t_key = f"{uniq[0]}-{uniq[1]}-{uniq[2]}"
+                    pay100 = float(raw_t.get(t_key, 0) or 0)
+                else:
+                    pay100 = float(raw_t or 0)
+                if pay100 > 0:
+                    return 1, int(round(unit * pay100))
             return 0, 0
 
         return 0, 0
@@ -1491,7 +1616,7 @@ class KeibaDB:
         confirmed_results_df: Optional[pd.DataFrame] = None,
     ) -> Dict[str, Any]:
         """
-        1. 推奨買い目の的中・収支確定
+        1. 推奨買い目の的中・収支確定（馬名照合により仮馬番ズレの誤的中を完全防止）
         2. race_reviews への予測誤差・外れ要因登録
         3. race_results への確定レース結果即時反映（次回再学習データ化）
         """
@@ -1501,11 +1626,71 @@ class KeibaDB:
 
         bets_df = self.get_race_bets(race_id)
 
-        inv_finish = {pos: hno for hno, pos in finish_order_map.items()}
+        # 確定結果DataFrameが未指定でも race_results に確定レコードがあれば自動参照する
+        eff_conf_df: Optional[pd.DataFrame] = None
+        if confirmed_results_df is not None and not confirmed_results_df.empty:
+            eff_conf_df = confirmed_results_df.copy()
+        else:
+            rid_s = str(race_id).strip()
+            id10_s = rid_s[2:] if (len(rid_s) == 12 and rid_s.startswith("20")) else rid_s
+            with self._lock, self._connect() as conn:
+                db_res = conn.execute(
+                    "SELECT * FROM race_results WHERE race_id IN (?, ?) AND finish_pos IS NOT NULL",
+                    [rid_s, id10_s],
+                ).df()
+            if len(db_res) >= 3:
+                eff_conf_df = db_res
+
+        confirmed_name_to_no: Dict[str, int] = {}
+        confirmed_no_to_name: Dict[int, str] = {}
+        confirmed_no_to_pos: Dict[int, int] = {int(k): int(v) for k, v in finish_order_map.items()}
+        eff_field_size = len(pred_df)
+
+        if eff_conf_df is not None and not eff_conf_df.empty:
+            eff_field_size = len(eff_conf_df)
+            for _, crow in eff_conf_df.iterrows():
+                c_hno = int(crow["horse_no"])
+                c_nm_raw = str(crow["horse_name"]).strip()
+                c_nm_clean = _clean_horse_name_for_match(c_nm_raw)
+                confirmed_no_to_name[c_hno] = c_nm_raw
+                if c_nm_clean:
+                    confirmed_name_to_no[c_nm_clean] = c_hno
+                if pd.notna(crow.get("finish_pos")):
+                    confirmed_no_to_pos[c_hno] = int(crow["finish_pos"])
+
+        inv_finish: Dict[int, int] = {}
+        for hno, pos in sorted(confirmed_no_to_pos.items(), key=lambda kv: kv[1]):
+            if int(pos) not in inv_finish:
+                inv_finish[int(pos)] = int(hno)
         n1 = int(inv_finish.get(1, 0))
         n2 = int(inv_finish.get(2, 0))
         n3 = int(inv_finish.get(3, 0))
-        name_map = dict(zip(pred_df["horse_no"].astype(int), pred_df["horse_name"].astype(str)))
+
+        pred_name_map = dict(zip(pred_df["horse_no"].astype(int), pred_df["horse_name"].astype(str)))
+        name_map = confirmed_no_to_name if confirmed_no_to_name else pred_name_map
+
+        # 払戻金辞書に単勝・複勝・ワイド等の欠損がある場合、確定オッズから安全補完（0円放置や異常値を防止）
+        eff_payouts: Dict[str, Any] = {
+            "win": payouts_per_100.get("win", 0),
+            "place": dict(payouts_per_100.get("place") or {}),
+            "quinella": payouts_per_100.get("quinella", 0),
+            "wide": dict(payouts_per_100.get("wide") or {}),
+            "trio": payouts_per_100.get("trio", 0),
+        }
+        if eff_conf_df is not None and not eff_conf_df.empty and "win_odds" in eff_conf_df.columns:
+            od_by_no = dict(
+                zip(
+                    eff_conf_df["horse_no"].astype(int),
+                    pd.to_numeric(eff_conf_df["win_odds"], errors="coerce").fillna(5.0),
+                )
+            )
+            if float(eff_payouts.get("win") or 0) <= 0 and n1 in od_by_no:
+                eff_payouts["win"] = int(round(max(1.0, float(od_by_no[n1])) * 100))
+            place_lim_fill = 2 if eff_field_size <= 7 else 3
+            for p_rk, p_hno in ((1, n1), (2, n2), (3, n3)):
+                if p_rk <= place_lim_fill and p_hno > 0 and str(p_hno) not in eff_payouts["place"]:
+                    est_pl = max(1.1, round(1.0 + (float(od_by_no.get(p_hno, 5.0)) - 1.0) * 0.24, 1))
+                    eff_payouts["place"][str(p_hno)] = int(round(est_pl * 100))
 
         total_stake = 0
         total_payout = 0
@@ -1521,7 +1706,11 @@ class KeibaDB:
                     str(brow["selection_nos"]),
                     stake,
                     (n1, n2, n3),
-                    payouts_per_100,
+                    eff_payouts,
+                    selection_names=str(brow.get("selection_names") or ""),
+                    confirmed_name_to_no=confirmed_name_to_no if confirmed_name_to_no else None,
+                    confirmed_no_to_pos=confirmed_no_to_pos,
+                    field_size=eff_field_size,
                 )
             else:
                 hit, pay = 0, 0
@@ -1531,13 +1720,26 @@ class KeibaDB:
         net_profit = total_payout - total_stake
         roi_pct = (total_payout / total_stake * 100.0) if total_stake > 0 else 100.0
 
-        # 予測1位馬の着順 ＆ 1着馬の予測順位
+        # 予測1位馬の着順 ＆ 1着馬の予測順位（馬名照合優先で仮馬番でも正確に算出）
         pred_sorted = pred_df.sort_values("final_win_prob", ascending=False).reset_index(drop=True)
         pred_sorted["pred_rank"] = pred_sorted.index + 1
-        top1_hno = int(pred_sorted.iloc[0]["horse_no"])
-        top1_pred_finish = int(finish_order_map.get(top1_hno, len(pred_df)))
+        top1_row = pred_sorted.iloc[0]
+        top1_clean_nm = _clean_horse_name_for_match(top1_row["horse_name"])
+        if confirmed_name_to_no and top1_clean_nm in confirmed_name_to_no:
+            top1_actual_hno = confirmed_name_to_no[top1_clean_nm]
+            top1_pred_finish = int(confirmed_no_to_pos.get(top1_actual_hno, eff_field_size))
+        else:
+            top1_hno = int(top1_row["horse_no"])
+            top1_pred_finish = int(confirmed_no_to_pos.get(top1_hno, len(pred_df)))
 
-        win_row = pred_sorted[pred_sorted["horse_no"] == n1]
+        winner_actual_name = _clean_horse_name_for_match(name_map.get(n1, ""))
+        if winner_actual_name:
+            pred_sorted["_clean_nm"] = pred_sorted["horse_name"].apply(_clean_horse_name_for_match)
+            win_row = pred_sorted[pred_sorted["_clean_nm"] == winner_actual_name]
+        else:
+            win_row = pd.DataFrame()
+        if win_row.empty:
+            win_row = pred_sorted[pred_sorted["horse_no"] == n1]
         winner_pred_rank = int(win_row.iloc[0]["pred_rank"]) if not win_row.empty else len(pred_df)
 
         meta = pred_df.iloc[0]
@@ -1588,16 +1790,15 @@ class KeibaDB:
                     int(winner_pred_rank),
                     error_summary,
                     json.dumps(error_factors, ensure_ascii=False),
-                    json.dumps(payouts_per_100, ensure_ascii=False),
+                    json.dumps(eff_payouts, ensure_ascii=False),
                 ],
             )
 
-        # 次回再学習用に確定結果を race_results に即時反映
+        # 次回再学習用に確定結果を race_results に即時反映（仮馬番の pred_df で既存実結果を上書き汚染しない）
         if confirmed_results_df is not None and not confirmed_results_df.empty:
             norm_res = self.normalize_dataframe(confirmed_results_df, require_finish_pos=True)
             self.upsert_race_results(norm_res)
-        else:
-            # 予測時出馬表情報 + 入力確定着順から race_results レコードを構築して即時反映
+        elif eff_conf_df is None or eff_conf_df.empty:
             synth = pred_df.copy()
             synth["race_date"] = synth["race_date"].astype(str).str.slice(0, 10)
             synth["post_time"] = "15:40"
@@ -2125,6 +2326,131 @@ class KeibaDB:
                 ],
             )
 
+    def get_highest_keiba_ai_version_tuple(
+        self, extra_version: Optional[str] = None
+    ) -> Optional[Tuple[int, int, int]]:
+        """DB内の model_versions / model_runs に記録されている最大の keibaAI_X.X.X タプルを返す。"""
+        tuples: List[Tuple[int, int, int]] = []
+        p_ex = parse_keiba_ai_version(extra_version)
+        if p_ex is not None:
+            tuples.append(p_ex)
+        with self._lock, self._connect() as conn:
+            v_rows = conn.execute("SELECT version_id FROM model_versions").fetchall()
+            r_rows = conn.execute("SELECT run_id FROM model_runs").fetchall()
+        for (vid,) in v_rows:
+            pt = parse_keiba_ai_version(vid)
+            if pt is not None:
+                tuples.append(pt)
+        for (rid,) in r_rows:
+            pt = parse_keiba_ai_version(rid)
+            if pt is not None:
+                tuples.append(pt)
+        return max(tuples) if tuples else None
+
+    def next_keiba_ai_version(self, current_model_version: Optional[str] = None) -> str:
+        """
+        次回アップデート用のモデル名（keibaAI_0.0.1 -> keibaAI_0.0.2 -> ...）を発行する。
+        まだ keibaAI_X.X.X が1つも無い場合は keibaAI_0.0.1 を返す。
+        """
+        highest = self.get_highest_keiba_ai_version_tuple(extra_version=current_model_version)
+        return increment_keiba_ai_version(highest)
+
+    def ensure_active_keiba_ai_version(
+        self, mdl: Any = None, model_path: Optional[Path] = None
+    ) -> str:
+        """
+        現在有効なモデルが旧形式名（v_selftune_... 等）や未設定の場合、keibaAI_0.0.1（または最新のkeibaAI_X.X.X）へ
+        正規化してモデル本体とDBレコードを同期する。
+        """
+        cur_v = getattr(mdl, "model_version_", None) if mdl is not None else None
+        parsed_cur = parse_keiba_ai_version(cur_v)
+        highest = self.get_highest_keiba_ai_version_tuple(extra_version=cur_v)
+
+        if parsed_cur is not None:
+            if highest is not None and highest > parsed_cur:
+                target_ver = f"keibaAI_{highest[0]}.{highest[1]}.{highest[2]}"
+            else:
+                target_ver = f"keibaAI_{parsed_cur[0]}.{parsed_cur[1]}.{parsed_cur[2]}"
+        elif highest is not None:
+            target_ver = f"keibaAI_{highest[0]}.{highest[1]}.{highest[2]}"
+        else:
+            target_ver = "keibaAI_0.0.1"
+
+        if mdl is not None and getattr(mdl, "model_version_", None) != target_ver:
+            mdl.model_version_ = target_ver
+            if isinstance(getattr(mdl, "walk_forward_summary_", None), dict):
+                mdl.walk_forward_summary_["model_version"] = target_ver
+            if model_path is not None:
+                try:
+                    mdl.save(model_path)
+                except Exception:
+                    pass
+
+        # DBの model_versions にまだ keibaAI_X.X.X が無ければ初期有効レコードとして同期登録
+        with self._lock, self._connect() as conn:
+            has_keiba_ver = conn.execute(
+                "SELECT COUNT(*) FROM model_versions WHERE version_id LIKE 'keibaAI_%'"
+            ).fetchone()[0]
+            if int(has_keiba_ver or 0) == 0:
+                legacy_active = conn.execute(
+                    "SELECT * FROM model_versions WHERE is_active = TRUE ORDER BY created_at DESC LIMIT 1"
+                ).df()
+                if not legacy_active.empty:
+                    lr = legacy_active.iloc[0]
+                    conn.execute("UPDATE model_versions SET is_active = FALSE WHERE is_active = TRUE")
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO model_versions
+                        (version_id, pipeline_key, parent_version_id, created_at, train_start_date, train_end_date,
+                         total_races, graded_races, eval_logloss, eval_brier, eval_roi_pct,
+                         retrain_trigger, model_file_path, is_active,
+                         latest_learned_race_date, latest_learned_race_name, added_races_count,
+                         hit_rate_pct, plus_race_pct, max_drawdown_yen, max_drawdown_pct)
+                        VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            target_ver,
+                            str(lr["pipeline_key"]),
+                            str(lr["version_id"]),
+                            str(lr["train_start_date"]),
+                            str(lr["train_end_date"]),
+                            int(lr["total_races"] or 0),
+                            int(lr["graded_races"] or 0),
+                            float(lr["eval_logloss"]) if pd.notna(lr["eval_logloss"]) else None,
+                            float(lr["eval_brier"]) if pd.notna(lr["eval_brier"]) else None,
+                            float(lr["eval_roi_pct"]) if pd.notna(lr["eval_roi_pct"]) else None,
+                            "migrated_to_keibaAI_semver",
+                            str(model_path or lr["model_file_path"] or ""),
+                            str(lr.get("latest_learned_race_date") or lr["train_end_date"] or "")[:10],
+                            str(lr.get("latest_learned_race_name") or "-"),
+                            int(lr.get("added_races_count") or 0),
+                            float(lr["hit_rate_pct"]) if pd.notna(lr.get("hit_rate_pct")) else None,
+                            float(lr["plus_race_pct"]) if pd.notna(lr.get("plus_race_pct")) else None,
+                            int(lr["max_drawdown_yen"]) if pd.notna(lr.get("max_drawdown_yen")) else None,
+                            float(lr["max_drawdown_pct"]) if pd.notna(lr.get("max_drawdown_pct")) else None,
+                        ],
+                    )
+                elif mdl is not None:
+                    db_s = self.get_db_summary()
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO model_versions
+                        (version_id, pipeline_key, parent_version_id, created_at, train_start_date, train_end_date,
+                         total_races, graded_races, eval_logloss, eval_brier, eval_roi_pct,
+                         retrain_trigger, model_file_path, is_active)
+                        VALUES (?, 'wf_integrated', NULL, CURRENT_TIMESTAMP, ?, ?, ?, ?, NULL, NULL, NULL, 'initial_keibaAI_0.0.1', ?, TRUE)
+                        """,
+                        [
+                            target_ver,
+                            str(getattr(mdl, "train_start_date_", "") or "2020-01-01")[:10],
+                            str(getattr(mdl, "train_end_date_", "") or today_jst().strftime("%Y-%m-%d"))[:10],
+                            int(db_s["total_races"]),
+                            int(db_s["graded_races"]),
+                            str(model_path or ""),
+                        ],
+                    )
+        return target_ver
+
     def get_model_versions(self, pipeline_key: Optional[str] = None) -> pd.DataFrame:
         with self._lock, self._connect() as conn:
             if pipeline_key:
@@ -2226,16 +2552,17 @@ class KeibaDB:
                        MIN(race_no) AS race_no,
                        MIN(race_name) AS race_name,
                        MIN(grade) AS grade,
+                       MIN(race_class) AS race_class,
                        MIN(surface) AS surface,
                        MIN(distance) AS distance,
                        COUNT(*) AS cnt
                 FROM race_results
                 WHERE REGEXP_MATCHES(race_id, '^[0-9]{10,12}$')
-                  AND grade IN ('G1', 'G2', 'G3')
+                  AND (grade IN ('G1', 'G2', 'G3', 'OP') OR race_class IN ('G1', 'G2', 'G3', 'OP', '3勝'))
                 GROUP BY race_id
                 HAVING COUNT(*) >= 6
                 ORDER BY race_date DESC
-                LIMIT 150
+                LIMIT 200
                 """
             ).df()
 
@@ -2357,18 +2684,31 @@ class KeibaDB:
                 or q in x["race_date"].lower()
                 or q in x["race_id_12"].lower()
             ]
+        else:
+            # 検索クエリ未指定時は「過去1ヶ月（-32日）〜今後2ヶ月（+65日）」のG1〜G3・OP・特別等を一覧表示
+            window_items = [x for x in items if -32 <= int(x["days_from_today"]) <= 65]
+            if len(window_items) >= 1:
+                items = window_items
 
-        items.sort(
-            key=lambda x: (
-                0 if x.get("is_saved_in_db") and abs(x["days_from_today"]) <= 30 else (
-                    1 if -7 <= x["days_from_today"] <= 21 else (
-                        2 if x.get("is_saved_in_db") else 3
-                    )
-                ),
-                abs(x["days_from_today"]),
-                x["race_date"],
-            )
-        )
+        # 基本の初期選択がG1になるよう、直近・今後2ヶ月内のG1を最上位にしつつ、以下は開催日が近い順（全グレード混在）に整列
+        def _cand_sort_key(x: Dict[str, Any]) -> Tuple[int, int, str, int]:
+            d = int(x["days_from_today"])
+            is_g1 = x.get("grade") == "G1"
+            if is_g1 and 0 <= d <= 65:
+                tier = 0
+            elif is_g1 and -32 <= d < 0:
+                tier = 1
+            elif 0 <= d <= 14:
+                tier = 2
+            elif -14 <= d < 0:
+                tier = 3
+            elif 14 < d <= 65:
+                tier = 4
+            else:
+                tier = 5
+            return (tier, abs(d), str(x["race_date"]), -int(x.get("race_no", 11)))
+
+        items.sort(key=_cand_sort_key)
         return items[:limit]
 
     def has_saved_race_data(self, race_id: str) -> bool:

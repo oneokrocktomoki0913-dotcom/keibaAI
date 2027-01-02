@@ -3,8 +3,9 @@ ev_optimizer.py - Shin市場勝率・単一強さスコア一貫確率導出(Pla
 """
 from __future__ import annotations
 
+import re
 from itertools import combinations
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -355,6 +356,59 @@ def estimate_place_odds(
     return est
 
 
+def _resolve_horse_spec_to_indices(
+    spec: Any,
+    horse_nos: np.ndarray,
+    horse_names: np.ndarray,
+) -> List[int]:
+    """
+    馬番（例: 5, '5', '5-8', [5, 8]）または馬名（例: 'フォーエバーヤング', ['クロワデュノール']）の指定を
+    df 内の 0-based index リストへ解決する。
+    """
+    if spec is None:
+        return []
+    tokens: List[str] = []
+    if isinstance(spec, (list, tuple, set)):
+        for item in spec:
+            if item is not None and str(item).strip():
+                tokens.extend(re.split(r"[\s,、/／\-－―→]+", str(item).strip()))
+    else:
+        s = str(spec).strip()
+        if s:
+            tokens.extend(re.split(r"[\s,、/／\-－―→]+", s))
+
+    no_to_idx = {int(hno): idx for idx, hno in enumerate(horse_nos)}
+    clean_names = [re.sub(r"\s+", "", str(nm)) for nm in horse_names]
+
+    resolved: List[int] = []
+    for tok in tokens:
+        t = re.sub(r"^[①-⑳]", "", tok.strip())
+        if not t:
+            continue
+        # 丸数字単独だった場合の復元
+        for num_k, circ_v in CIRCLED_NUMS.items():
+            if tok.strip() == circ_v and num_k in no_to_idx:
+                if no_to_idx[num_k] not in resolved:
+                    resolved.append(no_to_idx[num_k])
+                t = ""
+                break
+        if not t:
+            continue
+        t_num = re.sub(r"番$", "", t)
+        if t_num.isdigit():
+            h_n = int(t_num)
+            if h_n in no_to_idx and no_to_idx[h_n] not in resolved:
+                resolved.append(no_to_idx[h_n])
+            continue
+        t_clean = re.sub(r"\s+", "", t)
+        for idx_nm, c_nm in enumerate(clean_names):
+            if t_clean == c_nm or (len(t_clean) >= 2 and t_clean in c_nm):
+                if idx_nm not in resolved:
+                    resolved.append(idx_nm)
+                break
+    return resolved
+
+
 def build_ev_and_portfolio(
     pred_df: pd.DataFrame,
     total_budget: int = 10000,
@@ -366,19 +420,24 @@ def build_ev_and_portfolio(
     max_ev_cap_pct: float = 280.0,
     prob_method: str = "plackett_luce",
     allowed_ticket_types: Optional[List[str]] = None,
+    bet_conditions: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    全券種（単勝・複勝・ワイド・馬連・三連複）の期待値算出とリスク分散ポートフォリオ最適化を実行する。
+    全券種（単勝・複勝・ワイド・馬連・三連複）の期待値算出と軸一貫・予算完全一致ポートフォリオ最適化を実行する。
 
     改善仕様:
       1. 単一強さスコア (final_win_prob) から 1着・2着内・3着内・連系同時確率を一貫算出（逆転現象ゼロ）
       2. 逃げ馬同士のペア・三連複にはペース競合による共倒れ割引（負の相関）を適用
       3. 大穴の確率過信シュリンケージ＋EV上限ガード (デフォルト最大280% < 300%) を適用
-      4. 同一馬が絡む買い目の合計金額を総予算の50〜60%以内（max_horse_share）に厳格制限し、
-         さらに特定1頭の穴馬への買い目点数集中も抑制
-      5. 単勝EV < 100% でも 3着内率 >= 30% の実力人気馬は排除せず、「実力人気馬 × プラスEV穴馬」連系を積極構成
+      4. 【軸抜け防止】明確な軸馬（◎本命軸・○対抗軸・▲単穴）を定め、連系馬券は軸馬絡みのフォーメーションに統一し、
+         複勝の多頭バラ買い（軸不在）や三連複のみの縦目・3着抜けを防止
+      5. 【予算100%完全一致】推奨買い目の合計投資額が指定予算（100円単位）と1円もズレず完全一致するよう厳密配分
+      6. 【必須条件指定対応】使用者が指定した「買いたい券種・必須券種・軸馬・除外馬・個別必須買い目」を確実に反映
     """
-    if allowed_ticket_types is None:
+    cond = dict(bet_conditions) if bet_conditions else {}
+    if cond.get("allowed_ticket_types"):
+        allowed_ticket_types = list(cond["allowed_ticket_types"])
+    if not allowed_ticket_types:
         allowed_ticket_types = ["単勝", "複勝", "ワイド", "馬連", "三連複"]
 
     df = pred_df.sort_values("horse_no").reset_index(drop=True).copy()
@@ -470,6 +529,59 @@ def build_ev_and_portfolio(
     df["win_ev"] = win_evs
     df["place_ev"] = place_evs
 
+    # --- 使用者指定の必須条件（軸馬・除外馬・必須券種・個別必須買い目）を解決 ---
+    excluded_indices: Set[int] = set(
+        _resolve_horse_spec_to_indices(cond.get("exclude_horses"), horse_nos, horse_names)
+    )
+    user_axis_indices: List[int] = [
+        idx
+        for idx in _resolve_horse_spec_to_indices(cond.get("axis_horses"), horse_nos, horse_names)
+        if idx not in excluded_indices
+    ]
+    # 全頭除外になってしまった場合の安全ガード
+    if len(excluded_indices) >= n - 2:
+        excluded_indices.clear()
+
+    must_include_types: List[str] = [
+        str(t) for t in (cond.get("must_include_ticket_types") or []) if str(t) in allowed_ticket_types
+    ]
+    single_axis_strict = bool(cond.get("single_axis_strict", False))
+
+    # --- 軸抜け防止: ◎本命軸・○対抗軸・▲単穴（上位3軸ピラー）の決定 ---
+    axis_eval_scores = (
+        final_top3
+        * (1.0 + 0.40 * final_win_probs)
+        * np.where((win_evs >= 96.0) | (place_evs >= 99.0), 1.10, 1.0)
+    )
+    avail_ranked = [
+        int(idx) for idx in np.argsort(-axis_eval_scores) if int(idx) not in excluded_indices
+    ]
+    if not avail_ranked:
+        avail_ranked = list(range(n))
+
+    axis_pillars: List[int] = []
+    for u_ax in user_axis_indices:
+        if u_ax not in axis_pillars:
+            axis_pillars.append(u_ax)
+    for a_cand in avail_ranked:
+        if a_cand not in axis_pillars:
+            axis_pillars.append(a_cand)
+        if len(axis_pillars) >= min(3, len(avail_ranked)):
+            break
+
+    main_axis_idx = axis_pillars[0]
+    sub_axis_idx = axis_pillars[1] if len(axis_pillars) > 1 else main_axis_idx
+    third_axis_idx = axis_pillars[2] if len(axis_pillars) > 2 else sub_axis_idx
+    primary_two_axes = {main_axis_idx, sub_axis_idx}
+    pillar_set = {main_axis_idx} if (single_axis_strict and user_axis_indices) else set(axis_pillars[:3])
+
+    axis_summary_parts = [f"◎ {labels[main_axis_idx]}（本命軸）"]
+    if sub_axis_idx != main_axis_idx:
+        axis_summary_parts.append(f"○ {labels[sub_axis_idx]}（対抗軸）")
+    if third_axis_idx not in (main_axis_idx, sub_axis_idx):
+        axis_summary_parts.append(f"▲ {labels[third_axis_idx]}（単穴）")
+    axis_summary_str = " ／ ".join(axis_summary_parts)
+
     # 実力人気馬フラグ: 単勝EV < 100% でも 3着内率 >= 30% の馬は連系の有力軸として保護
     is_solid_popular = (win_evs < 100.0) & (final_top3 >= 0.30)
     is_value_horse = (
@@ -482,395 +594,686 @@ def build_ev_and_portfolio(
     best_single_ev = np.maximum(win_evs, place_evs)
     rel_ev_ratio = df["pure_win_prob"].to_numpy() / np.clip(shin_probs, 1e-5, 1.0)
     rel_score = best_single_ev + 15.0 * np.clip(rel_ev_ratio, 0.5, 2.0)
-    rel_rank_order = np.argsort(-rel_score)
+    rel_rank_order = [int(x) for x in np.argsort(-rel_score) if int(x) not in excluded_indices]
     is_rel_value = is_value_horse.copy()
-    is_rel_value[rel_rank_order[: min(4, n)]] = True
+    for r_i in rel_rank_order[: min(5, len(rel_rank_order))]:
+        is_rel_value[r_i] = True
 
-    top3_rank_order = np.argsort(-final_top3)
-    top3_top_set = set(int(x) for x in top3_rank_order[: min(3, n)])
+    top3_rank_order = [int(x) for x in np.argsort(-final_top3) if int(x) not in excluded_indices]
+    top3_top_set = set(top3_rank_order[: min(3, len(top3_rank_order))])
     in_top_pool = np.zeros(n, dtype=bool)
-    in_top_pool[top3_rank_order[: min(9, n)]] = True
-    exotic_eligible = is_value_horse | is_rel_value | is_solid_popular | in_top_pool
+    for t_i in top3_rank_order[: min(9, len(top3_rank_order))]:
+        in_top_pool[t_i] = True
+    for p_i in pillar_set:
+        in_top_pool[p_i] = True
+    exotic_eligible = (is_value_horse | is_rel_value | is_solid_popular | in_top_pool) & np.array(
+        [i not in excluded_indices for i in range(n)], dtype=bool
+    )
 
     all_candidates: List[Dict[str, Any]] = []
+    backup_non_pillar_candidates: List[Dict[str, Any]] = []
 
-    # 1. 単勝候補（基準達成フラグ meets_strict と相対上位フォールバック候補を一括収集）
-    if "単勝" in allowed_ticket_types:
-        for i in range(n):
-            p_eff = float(shrunk_win_p[i])
-            ev = float(win_evs[i])
-            meets_strict = bool(ev >= min_ev_pct and final_win_probs[i] >= 0.025)
-            is_viable = bool(meets_strict or final_win_probs[i] >= 0.025 or (i in top3_top_set))
-            if is_viable:
-                all_candidates.append(
-                    {
-                        "ticket_type": "単勝",
-                        "horses_idx": (i,),
-                        "selection_nos": f"{horse_nos[i]}",
-                        "selection_names": labels[i],
-                        "est_prob": p_eff,
-                        "est_odds": round(float(win_odds[i]), 2),
-                        "expected_value": ev,
-                        "has_solid_anchor": bool(final_top3[i] >= 0.30),
-                        "pairs_solid_and_value": False,
-                        "pairs_anchor_and_rel": bool(final_top3[i] >= 0.30 and is_rel_value[i]),
-                        "meets_strict": meets_strict,
-                    }
-                )
-
-    # 2. 複勝候補
-    if "複勝" in allowed_ticket_types:
-        for i in range(n):
-            p_eff = float(shrunk_place_p[i])
-            ev = float(place_evs[i])
-            meets_strict = bool(ev >= min_ev_pct and final_top3[i] >= 0.14)
-            is_viable = bool(meets_strict or final_top3[i] >= 0.12 or (i in top3_top_set))
-            if is_viable:
-                all_candidates.append(
-                    {
-                        "ticket_type": "複勝",
-                        "horses_idx": (i,),
-                        "selection_nos": f"{horse_nos[i]}",
-                        "selection_names": labels[i],
-                        "est_prob": p_eff,
-                        "est_odds": round(float(place_odds[i]), 2),
-                        "expected_value": ev,
-                        "has_solid_anchor": bool(final_top3[i] >= 0.30),
-                        "pairs_solid_and_value": False,
-                        "pairs_anchor_and_rel": bool(final_top3[i] >= 0.30),
-                        "meets_strict": meets_strict,
-                    }
-                )
-
-    # 3. ワイド・馬連候補（実力人気馬 × プラスEV/相対妙味馬の連系を重点評価）
     q_mod = model_exotics["quinella_mat"]
     q_mkt = np.clip(mkt_exotics["quinella_mat"], 1e-6, 0.95)
     w_mod = model_exotics["wide_mat"]
     w_mkt = np.clip(mkt_exotics["wide_mat"], 1e-6, 0.98)
+    j_mod = model_exotics["joint_123"]
+    j_mkt = mkt_exotics["joint_123"]
 
+    def _build_arbitrary_ticket_candidate(ttype: str, idxs_tuple: Tuple[int, ...], is_must: bool = False) -> Optional[Dict[str, Any]]:
+        """任意の券種・馬インデックス組から候補辞書を生成する（個別必須買い目および通常候補共通）。"""
+        s_idxs = tuple(sorted(set(int(x) for x in idxs_tuple if 0 <= int(x) < n)))
+        if ttype in ("単勝", "複勝") and len(s_idxs) == 1:
+            hi = s_idxs[0]
+            if ttype == "単勝":
+                p_e, ev_e, od_e = float(shrunk_win_p[hi]), float(win_evs[hi]), round(float(win_odds[hi]), 2)
+            else:
+                p_e, ev_e, od_e = float(shrunk_place_p[hi]), float(place_evs[hi]), round(float(place_odds[hi]), 2)
+            return {
+                "ticket_type": ttype,
+                "horses_idx": (hi,),
+                "selection_nos": f"{horse_nos[hi]}",
+                "selection_names": labels[hi],
+                "est_prob": p_e,
+                "est_odds": od_e,
+                "expected_value": ev_e,
+                "has_solid_anchor": bool(hi in pillar_set or final_top3[hi] >= 0.30),
+                "has_main_axis": bool(hi == main_axis_idx),
+                "has_primary_two_axis": bool(hi in primary_two_axes),
+                "pairs_solid_and_value": False,
+                "pairs_anchor_and_rel": bool(hi in pillar_set),
+                "meets_strict": bool(is_must or ev_e >= min_ev_pct),
+                "is_must_buy": is_must,
+            }
+        if ttype in ("ワイド", "馬連") and len(s_idxs) == 2:
+            i0, i1 = s_idxs[0], s_idxs[1]
+            if ttype == "ワイド":
+                od_e = float(np.clip(0.775 / w_mkt[i0, i1], 1.15, 220.0))
+                p_e, ev_e = shrink_probability_and_guard_ev(
+                    float(w_mod[i0, i1]), float(w_mkt[i0, i1]), od_e, tau_prior=0.025, max_ev_cap_pct=max_ev_cap_pct
+                )
+            else:
+                od_e = float(np.clip(0.775 / q_mkt[i0, i1], 1.4, 800.0))
+                p_e, ev_e = shrink_probability_and_guard_ev(
+                    float(q_mod[i0, i1]), float(q_mkt[i0, i1]), od_e, tau_prior=0.012, max_ev_cap_pct=max_ev_cap_pct
+                )
+            return {
+                "ticket_type": ttype,
+                "horses_idx": (i0, i1),
+                "selection_nos": f"{horse_nos[i0]}-{horse_nos[i1]}",
+                "selection_names": f"{labels[i0]} - {labels[i1]}",
+                "est_prob": p_e,
+                "est_odds": round(od_e, 1),
+                "expected_value": ev_e,
+                "has_solid_anchor": bool(i0 in pillar_set or i1 in pillar_set),
+                "has_main_axis": bool(main_axis_idx in (i0, i1)),
+                "has_primary_two_axis": bool(i0 in primary_two_axes or i1 in primary_two_axes),
+                "pairs_solid_and_value": bool({i0, i1} == {main_axis_idx, sub_axis_idx}),
+                "pairs_anchor_and_rel": True,
+                "meets_strict": bool(is_must or ev_e >= min_ev_pct),
+                "is_must_buy": is_must,
+            }
+        if ttype == "三連複" and len(s_idxs) == 3:
+            i0, i1, i2 = s_idxs[0], s_idxs[1], s_idxs[2]
+            p_raw = float(
+                j_mod[i0, i1, i2] + j_mod[i0, i2, i1] + j_mod[i1, i0, i2]
+                + j_mod[i1, i2, i0] + j_mod[i2, i0, i1] + j_mod[i2, i1, i0]
+            )
+            p_mkt_t = float(
+                max(
+                    j_mkt[i0, i1, i2] + j_mkt[i0, i2, i1] + j_mkt[i1, i0, i2]
+                    + j_mkt[i1, i2, i0] + j_mkt[i2, i0, i1] + j_mkt[i2, i1, i0],
+                    1e-6,
+                )
+            )
+            od_e = float(np.clip(0.750 / p_mkt_t, 1.8, 1800.0))
+            p_e, ev_e = shrink_probability_and_guard_ev(
+                p_raw, p_mkt_t, od_e, tau_prior=0.006, max_ev_cap_pct=max_ev_cap_pct
+            )
+            return {
+                "ticket_type": "三連複",
+                "horses_idx": (i0, i1, i2),
+                "selection_nos": f"{horse_nos[i0]}-{horse_nos[i1]}-{horse_nos[i2]}",
+                "selection_names": f"{labels[i0]} - {labels[i1]} - {labels[i2]}",
+                "est_prob": p_e,
+                "est_odds": round(od_e, 1),
+                "expected_value": ev_e,
+                "has_solid_anchor": bool(any(x in pillar_set for x in s_idxs)),
+                "has_main_axis": bool(main_axis_idx in s_idxs),
+                "has_primary_two_axis": bool(any(x in primary_two_axes for x in s_idxs)),
+                "pairs_solid_and_value": bool(main_axis_idx in s_idxs and sub_axis_idx in s_idxs),
+                "pairs_anchor_and_rel": True,
+                "meets_strict": bool(is_must or ev_e >= min_ev_pct),
+                "is_must_buy": is_must,
+            }
+        return None
+
+    # 1. 単勝候補（軸馬または高評価・妙味馬に限定し、無秩序な大穴単勝乱発を防止）
+    if "単勝" in allowed_ticket_types:
+        for i in range(n):
+            if i in excluded_indices:
+                continue
+            p_eff = float(shrunk_win_p[i])
+            ev = float(win_evs[i])
+            meets_strict = bool(ev >= min_ev_pct and final_win_probs[i] >= 0.030)
+            is_viable = bool(meets_strict or (i in pillar_set) or (final_win_probs[i] >= 0.035 and i in top3_rank_order[:6]))
+            if is_viable:
+                cand_obj = {
+                    "ticket_type": "単勝",
+                    "horses_idx": (i,),
+                    "selection_nos": f"{horse_nos[i]}",
+                    "selection_names": labels[i],
+                    "est_prob": p_eff,
+                    "est_odds": round(float(win_odds[i]), 2),
+                    "expected_value": ev,
+                    "has_solid_anchor": bool(i in pillar_set or final_top3[i] >= 0.30),
+                    "has_main_axis": bool(i == main_axis_idx),
+                    "has_primary_two_axis": bool(i in primary_two_axes),
+                    "pairs_solid_and_value": False,
+                    "pairs_anchor_and_rel": bool(i in pillar_set),
+                    "meets_strict": meets_strict,
+                    "is_must_buy": False,
+                }
+                if (not single_axis_strict) or (i in pillar_set):
+                    all_candidates.append(cand_obj)
+                else:
+                    backup_non_pillar_candidates.append(cand_obj)
+
+    # 2. 複勝候補（複勝多頭買いによる軸不在を防ぐため、原則は軸馬または上位妙味馬のみ候補化）
+    if "複勝" in allowed_ticket_types:
+        for i in range(n):
+            if i in excluded_indices:
+                continue
+            p_eff = float(shrunk_place_p[i])
+            ev = float(place_evs[i])
+            meets_strict = bool(ev >= min_ev_pct and final_top3[i] >= 0.16 and (i in pillar_set or i in top3_rank_order[:6]))
+            is_viable = bool(meets_strict or (i in pillar_set) or (final_top3[i] >= 0.18 and i in top3_rank_order[:5]))
+            if is_viable:
+                cand_obj = {
+                    "ticket_type": "複勝",
+                    "horses_idx": (i,),
+                    "selection_nos": f"{horse_nos[i]}",
+                    "selection_names": labels[i],
+                    "est_prob": p_eff,
+                    "est_odds": round(float(place_odds[i]), 2),
+                    "expected_value": ev,
+                    "has_solid_anchor": bool(i in pillar_set or final_top3[i] >= 0.30),
+                    "has_main_axis": bool(i == main_axis_idx),
+                    "has_primary_two_axis": bool(i in primary_two_axes),
+                    "pairs_solid_and_value": False,
+                    "pairs_anchor_and_rel": bool(i in pillar_set),
+                    "meets_strict": meets_strict,
+                    "is_must_buy": False,
+                }
+                if i in pillar_set or allowed_ticket_types == ["複勝"]:
+                    all_candidates.append(cand_obj)
+                else:
+                    backup_non_pillar_candidates.append(cand_obj)
+
+    # 3. ワイド・馬連候補（【軸抜け防止】連系は必ず ◎/○/▲ の軸ピラー馬を最低1頭含むペアを本線候補とする）
     eligible_indices = [idx for idx in range(n) if exotic_eligible[idx]]
     for i, j in combinations(eligible_indices, 2):
-        has_anchor = bool(is_solid_popular[i] or is_solid_popular[j] or final_top3[i] >= 0.30 or final_top3[j] >= 0.30)
-        has_val = bool(is_value_horse[i] or is_value_horse[j])
-        has_rel_val = bool(has_val or is_rel_value[i] or is_rel_value[j] or (i in top3_top_set and j in top3_top_set))
+        touches_pillar = bool(i in pillar_set or j in pillar_set)
+        touches_main = bool(main_axis_idx in (i, j))
+        touches_top2_axis = bool(i in primary_two_axes or j in primary_two_axes)
+        is_main_pair = bool({i, j} == {main_axis_idx, sub_axis_idx})
+
+        has_anchor = bool(touches_pillar or is_solid_popular[i] or is_solid_popular[j] or final_top3[i] >= 0.30 or final_top3[j] >= 0.30)
+        has_val = bool(is_value_horse[i] or is_value_horse[j] or is_main_pair)
+        has_rel_val = bool(has_val or is_rel_value[i] or is_rel_value[j] or touches_top2_axis)
         if not has_rel_val:
             continue
         is_solid_x_value = bool(
-            (is_solid_popular[i] and is_value_horse[j]) or (is_solid_popular[j] and is_value_horse[i])
+            is_main_pair
+            or (is_solid_popular[i] and is_value_horse[j])
+            or (is_solid_popular[j] and is_value_horse[i])
+            or (touches_main and (is_value_horse[i] or is_value_horse[j]))
         )
         is_anchor_x_rel = bool(
-            is_solid_x_value or (has_anchor and (is_rel_value[i] or is_rel_value[j]))
+            is_solid_x_value or (touches_pillar and (is_rel_value[i] or is_rel_value[j]))
         )
-        eff_min_ev = max(101.5, min_ev_pct - 3.5) if is_solid_x_value else (max(102.0, min_ev_pct - 2.5) if has_anchor else min_ev_pct)
+        eff_min_ev = max(101.0, min_ev_pct - 4.0) if is_solid_x_value else (max(102.0, min_ev_pct - 2.5) if has_anchor else min_ev_pct)
 
         if "ワイド" in allowed_ticket_types:
             o_w = float(np.clip(0.775 / w_mkt[i, j], 1.15, 220.0))
             p_w_eff, ev_w = shrink_probability_and_guard_ev(
-                float(w_mod[i, j]),
-                float(w_mkt[i, j]),
-                o_w,
-                tau_prior=0.025,
-                max_ev_cap_pct=max_ev_cap_pct,
+                float(w_mod[i, j]), float(w_mkt[i, j]), o_w, tau_prior=0.025, max_ev_cap_pct=max_ev_cap_pct
             )
-            meets_strict_w = bool(has_val and ev_w >= eff_min_ev and p_w_eff >= 0.035)
-            is_viable_w = bool(meets_strict_w or p_w_eff >= 0.030 or (i in top3_top_set and j in top3_top_set))
+            meets_strict_w = bool(touches_pillar and has_val and ev_w >= eff_min_ev and p_w_eff >= 0.035)
+            is_viable_w = bool(meets_strict_w or p_w_eff >= 0.030 or is_main_pair)
             if is_viable_w:
-                all_candidates.append(
-                    {
-                        "ticket_type": "ワイド",
-                        "horses_idx": (i, j),
-                        "selection_nos": f"{horse_nos[i]}-{horse_nos[j]}",
-                        "selection_names": f"{labels[i]} - {labels[j]}",
-                        "est_prob": p_w_eff,
-                        "est_odds": round(o_w, 1),
-                        "expected_value": ev_w,
-                        "has_solid_anchor": has_anchor,
-                        "pairs_solid_and_value": is_solid_x_value,
-                        "pairs_anchor_and_rel": is_anchor_x_rel,
-                        "meets_strict": meets_strict_w,
-                    }
-                )
+                c_w = {
+                    "ticket_type": "ワイド",
+                    "horses_idx": (i, j),
+                    "selection_nos": f"{horse_nos[i]}-{horse_nos[j]}",
+                    "selection_names": f"{labels[i]} - {labels[j]}",
+                    "est_prob": p_w_eff,
+                    "est_odds": round(o_w, 1),
+                    "expected_value": ev_w,
+                    "has_solid_anchor": has_anchor,
+                    "has_main_axis": touches_main,
+                    "has_primary_two_axis": touches_top2_axis,
+                    "pairs_solid_and_value": is_solid_x_value,
+                    "pairs_anchor_and_rel": is_anchor_x_rel,
+                    "meets_strict": meets_strict_w,
+                    "is_must_buy": False,
+                }
+                if touches_pillar:
+                    all_candidates.append(c_w)
+                else:
+                    backup_non_pillar_candidates.append(c_w)
 
         if "馬連" in allowed_ticket_types:
             o_q = float(np.clip(0.775 / q_mkt[i, j], 1.4, 800.0))
             p_q_eff, ev_q = shrink_probability_and_guard_ev(
-                float(q_mod[i, j]),
-                float(q_mkt[i, j]),
-                o_q,
-                tau_prior=0.012,
-                max_ev_cap_pct=max_ev_cap_pct,
+                float(q_mod[i, j]), float(q_mkt[i, j]), o_q, tau_prior=0.012, max_ev_cap_pct=max_ev_cap_pct
             )
-            meets_strict_q = bool(has_val and ev_q >= eff_min_ev and p_q_eff >= 0.012)
-            is_viable_q = bool(meets_strict_q or p_q_eff >= 0.010 or (i in top3_top_set and j in top3_top_set))
+            meets_strict_q = bool(touches_pillar and has_val and ev_q >= eff_min_ev and p_q_eff >= 0.012)
+            is_viable_q = bool(meets_strict_q or p_q_eff >= 0.010 or is_main_pair)
             if is_viable_q:
-                all_candidates.append(
-                    {
-                        "ticket_type": "馬連",
-                        "horses_idx": (i, j),
-                        "selection_nos": f"{horse_nos[i]}-{horse_nos[j]}",
-                        "selection_names": f"{labels[i]} - {labels[j]}",
-                        "est_prob": p_q_eff,
-                        "est_odds": round(o_q, 1),
-                        "expected_value": ev_q,
-                        "has_solid_anchor": has_anchor,
-                        "pairs_solid_and_value": is_solid_x_value,
-                        "pairs_anchor_and_rel": is_anchor_x_rel,
-                        "meets_strict": meets_strict_q,
-                    }
-                )
+                c_q = {
+                    "ticket_type": "馬連",
+                    "horses_idx": (i, j),
+                    "selection_nos": f"{horse_nos[i]}-{horse_nos[j]}",
+                    "selection_names": f"{labels[i]} - {labels[j]}",
+                    "est_prob": p_q_eff,
+                    "est_odds": round(o_q, 1),
+                    "expected_value": ev_q,
+                    "has_solid_anchor": has_anchor,
+                    "has_main_axis": touches_main,
+                    "has_primary_two_axis": touches_top2_axis,
+                    "pairs_solid_and_value": is_solid_x_value,
+                    "pairs_anchor_and_rel": is_anchor_x_rel,
+                    "meets_strict": meets_strict_q,
+                    "is_must_buy": False,
+                }
+                if touches_pillar:
+                    all_candidates.append(c_q)
+                else:
+                    backup_non_pillar_candidates.append(c_q)
 
-    # 4. 三連複候補
+    # 4. 三連複候補（【軸抜け防止】必ず ◎ または ○ の上位軸を含む3頭組を中心に構成）
     if "三連複" in allowed_ticket_types:
-        j_mod = model_exotics["joint_123"]
-        j_mkt = mkt_exotics["joint_123"]
         trio_pool = sorted(
             eligible_indices,
-            key=lambda idx: float(final_top3[idx]) * (1.15 if is_value_horse[idx] else (1.06 if is_rel_value[idx] else 1.0)),
+            key=lambda idx: float(final_top3[idx]) * (1.25 if idx in pillar_set else (1.15 if is_value_horse[idx] else 1.0)),
             reverse=True,
         )[: min(8, len(eligible_indices))]
         trio_pool = sorted(trio_pool)
 
         for i, j, k in combinations(trio_pool, 3):
-            has_val_t = bool(is_value_horse[i] or is_value_horse[j] or is_value_horse[k])
+            touches_pillar_t = bool(i in pillar_set or j in pillar_set or k in pillar_set)
+            touches_main_t = bool(main_axis_idx in (i, j, k))
+            touches_top2_t = bool(any(x in primary_two_axes for x in (i, j, k)))
+            has_val_t = bool(is_value_horse[i] or is_value_horse[j] or is_value_horse[k] or (touches_main_t and sub_axis_idx in (i, j, k)))
             has_rel_t = bool(has_val_t or is_rel_value[i] or is_rel_value[j] or is_rel_value[k])
             if not has_rel_t:
                 continue
             p_trio_raw = float(
-                j_mod[i, j, k]
-                + j_mod[i, k, j]
-                + j_mod[j, i, k]
-                + j_mod[j, k, i]
-                + j_mod[k, i, j]
-                + j_mod[k, j, i]
+                j_mod[i, j, k] + j_mod[i, k, j] + j_mod[j, i, k]
+                + j_mod[j, k, i] + j_mod[k, i, j] + j_mod[k, j, i]
             )
             p_mkt_trio = float(
                 max(
-                    j_mkt[i, j, k]
-                    + j_mkt[i, k, j]
-                    + j_mkt[j, i, k]
-                    + j_mkt[j, k, i]
-                    + j_mkt[k, i, j]
-                    + j_mkt[k, j, i],
+                    j_mkt[i, j, k] + j_mkt[i, k, j] + j_mkt[j, i, k]
+                    + j_mkt[j, k, i] + j_mkt[k, i, j] + j_mkt[k, j, i],
                     1e-6,
                 )
             )
             o_trio = float(np.clip(0.750 / p_mkt_trio, 1.8, 1800.0))
             p_trio_eff, ev_trio = shrink_probability_and_guard_ev(
-                p_trio_raw,
-                p_mkt_trio,
-                o_trio,
-                tau_prior=0.006,
-                max_ev_cap_pct=max_ev_cap_pct,
+                p_trio_raw, p_mkt_trio, o_trio, tau_prior=0.006, max_ev_cap_pct=max_ev_cap_pct
             )
-            has_anchor = bool(final_top3[i] >= 0.30 or final_top3[j] >= 0.30 or final_top3[k] >= 0.30)
-            has_solid_pop = bool(is_solid_popular[i] or is_solid_popular[j] or is_solid_popular[k])
-            eff_min_ev = max(102.5, min_ev_pct - 2.5) if has_solid_pop else (max(103.0, min_ev_pct - 1.5) if has_anchor else (min_ev_pct + 3.0))
-            meets_strict_t = bool(has_val_t and ev_trio >= eff_min_ev and p_trio_eff >= 0.007)
+            has_anchor = bool(touches_pillar_t or final_top3[i] >= 0.30 or final_top3[j] >= 0.30 or final_top3[k] >= 0.30)
+            has_solid_pop = bool(is_solid_popular[i] or is_solid_popular[j] or is_solid_popular[k] or touches_main_t)
+            eff_min_ev = max(102.0, min_ev_pct - 3.0) if has_solid_pop else (max(103.0, min_ev_pct - 1.5) if has_anchor else (min_ev_pct + 3.0))
+            meets_strict_t = bool(touches_top2_t and has_val_t and ev_trio >= eff_min_ev and p_trio_eff >= 0.007)
             is_viable_t = bool(meets_strict_t or p_trio_eff >= 0.006 or {i, j, k} == top3_top_set)
             if is_viable_t:
-                all_candidates.append(
-                    {
-                        "ticket_type": "三連複",
-                        "horses_idx": (i, j, k),
-                        "selection_nos": f"{horse_nos[i]}-{horse_nos[j]}-{horse_nos[k]}",
-                        "selection_names": f"{labels[i]} - {labels[j]} - {labels[k]}",
-                        "est_prob": p_trio_eff,
-                        "est_odds": round(o_trio, 1),
-                        "expected_value": ev_trio,
-                        "has_solid_anchor": has_anchor,
-                        "pairs_solid_and_value": has_solid_pop,
-                        "pairs_anchor_and_rel": bool(has_solid_pop or has_anchor),
-                        "meets_strict": meets_strict_t,
-                    }
-                )
+                c_t = {
+                    "ticket_type": "三連複",
+                    "horses_idx": (i, j, k),
+                    "selection_nos": f"{horse_nos[i]}-{horse_nos[j]}-{horse_nos[k]}",
+                    "selection_names": f"{labels[i]} - {labels[j]} - {labels[k]}",
+                    "est_prob": p_trio_eff,
+                    "est_odds": round(o_trio, 1),
+                    "expected_value": ev_trio,
+                    "has_solid_anchor": has_anchor,
+                    "has_main_axis": touches_main_t,
+                    "has_primary_two_axis": touches_top2_t,
+                    "pairs_solid_and_value": has_solid_pop,
+                    "pairs_anchor_and_rel": bool(has_solid_pop or has_anchor),
+                    "meets_strict": meets_strict_t,
+                    "is_must_buy": False,
+                }
+                if touches_pillar_t:
+                    all_candidates.append(c_t)
+                else:
+                    backup_non_pillar_candidates.append(c_t)
 
-    # 万一 allowed_ticket_types の指定が特殊で候補が空の場合の最終セーフティネット（買い目0点を完全に防止）
+    # 万一候補が空ならバックアップまたは本命軸単複で補完（買い目0点を完全防止）
+    if not all_candidates and backup_non_pillar_candidates:
+        all_candidates.extend(backup_non_pillar_candidates)
     if not all_candidates:
-        best_i = int(np.argmax(final_win_probs))
         fallback_ttype = allowed_ticket_types[0] if allowed_ticket_types else "単勝"
-        if fallback_ttype == "複勝":
-            all_candidates.append(
-                {
-                    "ticket_type": "複勝",
-                    "horses_idx": (best_i,),
-                    "selection_nos": f"{horse_nos[best_i]}",
-                    "selection_names": labels[best_i],
-                    "est_prob": float(shrunk_place_p[best_i]),
-                    "est_odds": round(float(place_odds[best_i]), 2),
-                    "expected_value": float(place_evs[best_i]),
-                    "has_solid_anchor": True,
-                    "pairs_solid_and_value": False,
-                    "pairs_anchor_and_rel": True,
-                    "meets_strict": False,
-                }
-            )
-        else:
-            all_candidates.append(
-                {
-                    "ticket_type": "単勝",
-                    "horses_idx": (best_i,),
-                    "selection_nos": f"{horse_nos[best_i]}",
-                    "selection_names": labels[best_i],
-                    "est_prob": float(shrunk_win_p[best_i]),
-                    "est_odds": round(float(win_odds[best_i]), 2),
-                    "expected_value": float(win_evs[best_i]),
-                    "has_solid_anchor": True,
-                    "pairs_solid_and_value": False,
-                    "pairs_anchor_and_rel": True,
-                    "meets_strict": False,
-                }
-            )
+        fb_c = _build_arbitrary_ticket_candidate(
+            "複勝" if fallback_ttype == "複勝" else "単勝",
+            (main_axis_idx,),
+            is_must=False,
+        )
+        if fb_c is not None:
+            all_candidates.append(fb_c)
 
-    # 1頭あたり投資上限: 原則 総予算の50〜60%以内（本命軸でも最大70%以内、かつ穴馬1頭への点数集中も制限）
-    base_share = float(np.clip(max_horse_share, 0.30, 0.60))
+    # --- 個別必須買い目（must_buy_tickets: 「この馬券は買いたい」）の構築・組み込み ---
+    must_buy_locked: List[Tuple[Dict[str, Any], int]] = []
+    for mb_spec in (cond.get("must_buy_tickets") or []):
+        if not isinstance(mb_spec, dict):
+            continue
+        mb_type = str(mb_spec.get("ticket_type") or "").strip()
+        if mb_type not in ("単勝", "複勝", "ワイド", "馬連", "三連複"):
+            continue
+        mb_idxs = _resolve_horse_spec_to_indices(mb_spec.get("horses"), horse_nos, horse_names)
+        req_arity = 1 if mb_type in ("単勝", "複勝") else (2 if mb_type in ("ワイド", "馬連") else 3)
+        if len(mb_idxs) < req_arity:
+            # 1頭だけ指定で馬連/ワイド/三連複が指定された場合は◎本命軸・○対抗軸を自動補完
+            for ax_fill in axis_pillars:
+                if ax_fill not in mb_idxs:
+                    mb_idxs.append(ax_fill)
+                if len(mb_idxs) >= req_arity:
+                    break
+        if len(mb_idxs) >= req_arity:
+            mb_cand = _build_arbitrary_ticket_candidate(mb_type, tuple(mb_idxs[:req_arity]), is_must=True)
+            if mb_cand is not None:
+                raw_min_st = int(mb_spec.get("min_stake") or 0)
+                min_st_100 = max(100, (raw_min_st // 100) * 100) if raw_min_st > 0 else 0
+                must_buy_locked.append((mb_cand, min_st_100))
+
+    # --- 1頭あたり投資上限 ＆ 予算100%完全一致アロケータ ---
+    budget_100 = max(100, int(total_budget // 100) * 100)
+    base_share = float(np.clip(max_horse_share, 0.30, 1.00))
     anchor_share = (
-        float(np.clip(max_anchor_horse_share, base_share, 0.70))
+        float(np.clip(max_anchor_horse_share, base_share, 1.00))
         if max_anchor_horse_share is not None
         else base_share
     )
-    budget_100 = max(100, int(total_budget // 100) * 100)
+    if single_axis_strict and user_axis_indices:
+        anchor_share = 1.00
+
     per_horse_yen_cap: Dict[int, int] = {}
     per_horse_ticket_cap: Dict[int, int] = {}
     for h_i in range(n):
-        is_main_anchor = bool(final_top3[h_i] >= 0.45 and win_odds[h_i] <= 4.0)
+        is_main_anchor = bool(
+            (single_axis_strict and h_i == main_axis_idx)
+            or (final_top3[h_i] >= 0.45 and win_odds[h_i] <= 4.0)
+        )
         sh = anchor_share if is_main_anchor else base_share
-        per_horse_yen_cap[h_i] = max(100, int((total_budget * sh) // 100) * 100)
-        # 単勝10倍以上の穴馬1頭が全買い目の過半数を占拠するのを禁止
+        per_horse_yen_cap[h_i] = max(100, int((budget_100 * sh) // 100) * 100)
         per_horse_ticket_cap[h_i] = (
-            max(3, int(max_tickets * 0.45)) if win_odds[h_i] >= 10.0 else max(4, int(max_tickets * 0.65))
+            max(3, int(max_tickets * 0.45))
+            if (win_odds[h_i] >= 10.0 and h_i not in pillar_set)
+            else max(5, int(max_tickets * 0.75))
         )
 
-    type_cap_ratio = {"単勝": 0.35, "複勝": 0.35, "ワイド": 0.25, "馬連": 0.22, "三連複": 0.15}
+    type_cap_ratio = {"単勝": 0.40, "複勝": 0.35, "ワイド": 0.32, "馬連": 0.30, "三連複": 0.22}
 
-    def _allocate_portfolio(
-        sorted_cands: List[Dict[str, Any]], eff_max_tickets: int
+    def _score_candidate_axis_synergy(c: Dict[str, Any]) -> float:
+        """軸一貫ボーナス（◎本命軸＞○対抗軸＞▲単穴の優先順位を明確化し軸抜けを防ぐ）。"""
+        if c.get("has_main_axis") and (sub_axis_idx in c["horses_idx"]) and len(c["horses_idx"]) >= 2:
+            return 1.34  # ◎×○ 本線ボーナス
+        if c.get("has_main_axis"):
+            return 1.24
+        if c.get("has_primary_two_axis"):
+            return 1.12
+        return 1.00
+
+    def _allocate_exact_budget(
+        primary_sorted: List[Dict[str, Any]],
+        eff_max_tickets: int,
+        extra_pool: List[Dict[str, Any]],
     ) -> Tuple[List[Dict[str, Any]], List[int], Dict[int, int], Dict[int, int], int, List[int]]:
-        sel = sorted_cands[: max(eff_max_tickets * 3, 30)]
+        """
+        指定予算 budget_100 を100円単位で【100%完全消化 (sp_yen == budget_100)】しつつ、
+        軸一貫ルール・複勝乱発防止・必須買い目条件・1頭投資上限を守る多段階アロケータ。
+        """
+        # 候補リスト統合（必須指定買い目を先頭に配置し重複キーを排除）
+        merged_sel: List[Dict[str, Any]] = []
+        seen_keys: Dict[Tuple[str, Tuple[int, ...]], int] = {}
+        fixed_min_by_idx: Dict[int, int] = {}
+
+        for mb_c, mb_min_st in must_buy_locked:
+            k_mb = (str(mb_c["ticket_type"]), tuple(mb_c["horses_idx"]))
+            if k_mb not in seen_keys:
+                idx_new = len(merged_sel)
+                seen_keys[k_mb] = idx_new
+                mb_copy = dict(mb_c)
+                mb_copy["utility"] = max(float(mb_copy.get("utility", 0.5)), 9.0)
+                mb_copy["kelly_frac"] = max(float(mb_copy.get("kelly_frac", 0.08)), 0.08)
+                merged_sel.append(mb_copy)
+                fixed_min_by_idx[idx_new] = mb_min_st
+            else:
+                ex_i = seen_keys[k_mb]
+                fixed_min_by_idx[ex_i] = max(fixed_min_by_idx.get(ex_i, 0), mb_min_st)
+
+        for cand_src in (primary_sorted, extra_pool):
+            for c_item in cand_src:
+                k_c = (str(c_item["ticket_type"]), tuple(c_item["horses_idx"]))
+                if k_c not in seen_keys:
+                    seen_keys[k_c] = len(merged_sel)
+                    merged_sel.append(dict(c_item))
+
         h_exp: Dict[int, int] = {i: 0 for i in range(n)}
         h_tcnt: Dict[int, int] = {i: 0 for i in range(n)}
-        st_list = [0] * len(sel)
+        type_tcnt: Dict[str, int] = {}
+        st_list = [0] * len(merged_sel)
         act_cnt = 0
         sp_yen = 0
+        local_horse_cap = dict(per_horse_yen_cap)
 
-        t_caps = [
-            max(100, int((budget_100 * type_cap_ratio.get(c["ticket_type"], 0.20)) // 100) * 100)
-            for c in sel
-        ]
-        k_sum = max(sum(c["kelly_frac"] for c in sel[:eff_max_tickets]), 1e-6)
-        sc_fac = min(3.2, 0.85 / k_sum)
-        tgt_stakes = [
-            min(
-                t_caps[idx],
-                max(100, int(round((budget_100 * c["kelly_frac"] * sc_fac) / 100.0)) * 100),
+        # 単勝・複勝の点数上限（複勝5頭買い等のバラ買い防止）
+        only_place = set(allowed_ticket_types) == {"複勝"}
+        only_win = set(allowed_ticket_types) == {"単勝"}
+        max_place_tickets = eff_max_tickets if only_place else 1
+        max_win_tickets = eff_max_tickets if only_win else 2
+
+        def _add_100(idx_t: int, allow_raise_horse_cap: bool = False) -> bool:
+            nonlocal act_cnt, sp_yen
+            if sp_yen + 100 > budget_100:
+                return False
+            c_t = merged_sel[idx_t]
+            if not allow_raise_horse_cap:
+                if any(h_exp[h_i] + 100 > local_horse_cap[h_i] for h_i in c_t["horses_idx"]):
+                    return False
+            else:
+                for h_i in c_t["horses_idx"]:
+                    if h_exp[h_i] + 100 > local_horse_cap[h_i]:
+                        local_horse_cap[h_i] = h_exp[h_i] + 100
+            if st_list[idx_t] == 0:
+                act_cnt += 1
+                tt = str(c_t["ticket_type"])
+                type_tcnt[tt] = type_tcnt.get(tt, 0) + 1
+                for h_i in c_t["horses_idx"]:
+                    h_tcnt[h_i] += 1
+            st_list[idx_t] += 100
+            sp_yen += 100
+            for h_i in c_t["horses_idx"]:
+                h_exp[h_i] += 100
+            return True
+
+        # Phase 0-A: 個別必須買い目 (must_buy_tickets) の確定確保
+        for idx_m, req_min_yen in fixed_min_by_idx.items():
+            target_m = req_min_yen if req_min_yen >= 100 else max(100, min(300, (budget_100 // 1000) * 100))
+            while st_list[idx_m] < target_m and sp_yen + 100 <= budget_100:
+                if not _add_100(idx_m, allow_raise_horse_cap=True):
+                    break
+
+        # Phase 0-B: 必須券種 (must_include_ticket_types) と使用者指定軸馬 (user_axis_indices) の最低1点確保
+        for req_tt in must_include_types:
+            if sp_yen + 100 > budget_100:
+                break
+            if any(st_list[i] > 0 and merged_sel[i]["ticket_type"] == req_tt for i in range(len(merged_sel))):
+                continue
+            for idx_c, c_c in enumerate(merged_sel):
+                if c_c["ticket_type"] == req_tt:
+                    if _add_100(idx_c, allow_raise_horse_cap=False):
+                        break
+
+        for req_ax in user_axis_indices:
+            if sp_yen + 100 > budget_100:
+                break
+            if any(st_list[i] > 0 and req_ax in merged_sel[i]["horses_idx"] for i in range(len(merged_sel))):
+                continue
+            for idx_c, c_c in enumerate(merged_sel):
+                if req_ax in c_c["horses_idx"]:
+                    if _add_100(idx_c, allow_raise_horse_cap=False):
+                        break
+
+        # Phase 0-C: 軸馬の本線ライン保護（三連複が入る場合や連系許可時に ◎軸 の2頭系 馬連/ワイド を最低1点確保して3着抜け全滅を防ぐ）
+        if sp_yen + 100 <= budget_100 and any(t in allowed_ticket_types for t in ("ワイド", "馬連")):
+            has_main_pair_active = any(
+                st_list[i] > 0
+                and merged_sel[i]["ticket_type"] in ("ワイド", "馬連")
+                and main_axis_idx in merged_sel[i]["horses_idx"]
+                for i in range(len(merged_sel))
             )
-            for idx, c in enumerate(sel)
+            if not has_main_pair_active:
+                for idx_c, c_c in enumerate(merged_sel):
+                    if c_c["ticket_type"] in ("ワイド", "馬連") and main_axis_idx in c_c["horses_idx"]:
+                        if _add_100(idx_c, allow_raise_horse_cap=False):
+                            break
+
+        # Phase 1: 比例ターゲット金額（合計が100%予算になるよう正規化）に基づく分散配分
+        t_caps = [
+            max(
+                st_list[idx],
+                max(200, int((budget_100 * type_cap_ratio.get(c["ticket_type"], 0.25)) // 100) * 100),
+            )
+            for idx, c in enumerate(merged_sel)
         ]
+
+        # まず採用候補インデックス集合を決定（最大 eff_max_tickets 点）
+        chosen_indices: List[int] = [i for i in range(len(merged_sel)) if st_list[i] > 0]
+        for idx_c, c_c in enumerate(merged_sel):
+            if len(chosen_indices) >= max(eff_max_tickets, len(chosen_indices)):
+                if idx_c not in chosen_indices:
+                    continue
+            if idx_c in chosen_indices:
+                continue
+            tt = str(c_c["ticket_type"])
+            if tt == "複勝" and type_tcnt.get("複勝", 0) + sum(1 for j in chosen_indices if st_list[j] == 0 and merged_sel[j]["ticket_type"] == "複勝") >= max_place_tickets:
+                continue
+            if tt == "単勝" and type_tcnt.get("単勝", 0) + sum(1 for j in chosen_indices if st_list[j] == 0 and merged_sel[j]["ticket_type"] == "単勝") >= max_win_tickets:
+                continue
+            if any(h_tcnt[h_i] + 1 > per_horse_ticket_cap[h_i] for h_i in c_c["horses_idx"]):
+                continue
+            if any(h_exp[h_i] + 100 > local_horse_cap[h_i] for h_i in c_c["horses_idx"]):
+                continue
+            chosen_indices.append(idx_c)
+            if len(chosen_indices) >= eff_max_tickets:
+                break
+
+        w_sum = max(sum(max(float(merged_sel[i].get("kelly_frac", 0.01)), 1e-4) for i in chosen_indices), 1e-6)
+        tgt_stakes = [0] * len(merged_sel)
+        for i in chosen_indices:
+            w_share = max(float(merged_sel[i].get("kelly_frac", 0.01)), 1e-4) / w_sum
+            raw_tgt = int(round((budget_100 * w_share) / 100.0)) * 100
+            tgt_stakes[i] = max(st_list[i], min(t_caps[i], max(100, raw_tgt)))
 
         prog_flag = True
         while prog_flag and sp_yen + 100 <= budget_100:
             prog_flag = False
-            for idx, c in enumerate(sel):
+            for i in chosen_indices:
                 if sp_yen + 100 > budget_100:
                     break
-                if st_list[idx] == 0:
-                    if act_cnt >= eff_max_tickets:
-                        continue
-                    if any(h_tcnt[h_i] + 1 > per_horse_ticket_cap[h_i] for h_i in c["horses_idx"]):
-                        continue
-                if st_list[idx] >= tgt_stakes[idx] or st_list[idx] + 100 > t_caps[idx]:
+                if st_list[i] >= tgt_stakes[i] or st_list[i] + 100 > t_caps[i]:
                     continue
-                if any(h_exp[h_i] + 100 > per_horse_yen_cap[h_i] for h_i in c["horses_idx"]):
+                if st_list[i] == 0 and any(h_tcnt[h_i] + 1 > per_horse_ticket_cap[h_i] for h_i in merged_sel[i]["horses_idx"]):
                     continue
+                if _add_100(i, allow_raise_horse_cap=False):
+                    prog_flag = True
 
-                if st_list[idx] == 0:
-                    act_cnt += 1
-                    for h_i in c["horses_idx"]:
-                        h_tcnt[h_i] += 1
-                st_list[idx] += 100
-                sp_yen += 100
-                for h_i in c["horses_idx"]:
-                    h_exp[h_i] += 100
-                prog_flag = True
+        # Phase 2A: 端数や券種別キャップで余った予算を、採用済み買い目へ1頭上限(local_horse_cap)内で優先再配分
+        prog_2a = True
+        while prog_2a and sp_yen + 100 <= budget_100:
+            prog_2a = False
+            for i in chosen_indices:
+                if sp_yen + 100 > budget_100:
+                    break
+                if st_list[i] > 0 and _add_100(i, allow_raise_horse_cap=False):
+                    prog_2a = True
 
-        return sel, st_list, h_exp, h_tcnt, sp_yen, t_caps
+        # Phase 2B: ◎軸が55%上限に達して予算が残っている場合、○対抗軸・▲単穴軸などの次点候補を追加して1頭上限内で予算100%を完全消化
+        hard_ticket_limit = max(max_tickets, len(chosen_indices) + 4)
+        prog_2b = True
+        while prog_2b and sp_yen + 100 <= budget_100:
+            prog_2b = False
+            for idx_all, c_all in enumerate(merged_sel):
+                if sp_yen + 100 > budget_100:
+                    break
+                if st_list[idx_all] == 0:
+                    if act_cnt >= hard_ticket_limit:
+                        continue
+                    tt_a = str(c_all["ticket_type"])
+                    if tt_a == "複勝" and type_tcnt.get("複勝", 0) >= max(max_place_tickets, 2):
+                        continue
+                if _add_100(idx_all, allow_raise_horse_cap=False):
+                    prog_2b = True
 
-    # Step A: まず従来通りの厳格期待値基準（min_ev_pct）クリア候補のみでポートフォリオ構築を試行
+        # Phase 2C: 点数上限のみ緩めてでも local_horse_cap 内で残り予算を完全消化
+        prog_2c = True
+        while prog_2c and sp_yen + 100 <= budget_100:
+            prog_2c = False
+            for idx_all in range(len(merged_sel)):
+                if sp_yen + 100 > budget_100:
+                    break
+                if _add_100(idx_all, allow_raise_horse_cap=False):
+                    prog_2c = True
+
+        # Phase 3: 万一3頭立て三連複限定など数学的に1頭上限内で予算消化不可能な特殊条件時のみ、採用買い目へ残額を配分して予算100%一致を保証
+        while sp_yen + 100 <= budget_100 and merged_sel:
+            made_3 = False
+            active_idxs = [i for i in range(len(merged_sel)) if st_list[i] > 0] or [0]
+            for i in active_idxs:
+                if sp_yen + 100 > budget_100:
+                    break
+                if _add_100(i, allow_raise_horse_cap=True):
+                    made_3 = True
+            if not made_3:
+                break
+
+        for h_k, cap_v in local_horse_cap.items():
+            per_horse_yen_cap[h_k] = max(per_horse_yen_cap[h_k], cap_v)
+
+        return merged_sel, st_list, h_exp, h_tcnt, sp_yen, t_caps
+
+    # バックアップ候補にもスコアを付与（Phase 2B で1頭上限を守りつつ予算100%消化する際のサブプール用）
+    scored_backups: List[Dict[str, Any]] = []
+    for bc in backup_non_pillar_candidates:
+        bc_copy = dict(bc)
+        p_b = float(bc_copy["est_prob"])
+        ev_r_b = max(float(bc_copy["expected_value"]) / 100.0, 0.20)
+        bc_copy["utility"] = (ev_r_b ** 3.0) * (p_b ** 0.32) * 0.75
+        bc_copy["kelly_frac"] = max(0.004, bc_copy["utility"] * 0.10)
+        scored_backups.append(bc_copy)
+    scored_backups.sort(key=lambda x: (x["utility"], x["expected_value"]), reverse=True)
+
+    # Step A: 厳格期待値基準（min_ev_pct）クリア候補でのポートフォリオ構築を試行
     strict_candidates = [dict(c) for c in all_candidates if c["meets_strict"]]
     for c in strict_candidates:
         p = c["est_prob"]
         b = max(c["est_odds"] - 1.0, 0.05)
         edge = max(0.0, (c["expected_value"] / 100.0) - 1.0)
         raw_kelly = max(0.0, edge / b) * kelly_fraction
-        stability_boost = 1.22 if c["pairs_solid_and_value"] else (1.12 if c["has_solid_anchor"] else 1.0)
-        # p^0.35 を掛けることで極低確率の大穴ばかりが上位を独占するのを防ぐ
-        c["kelly_frac"] = raw_kelly
-        c["utility"] = edge * (p ** 0.35) * stability_boost
+        stability_boost = (1.22 if c["pairs_solid_and_value"] else (1.12 if c["has_solid_anchor"] else 1.0)) * _score_candidate_axis_synergy(c)
+        c["kelly_frac"] = max(raw_kelly, 0.004)
+        c["utility"] = max(edge, 0.005) * (p ** 0.35) * stability_boost
 
-    total_kelly_demand = sum(c["kelly_frac"] for c in strict_candidates)
-    strict_best_ev = max((c["expected_value"] for c in strict_candidates), default=0.0)
+    # 全候補（軸ピラー絡み）にも相対効率スコアを付与（予算消化時の次点補完および低EVフォールバック用）
+    fb_candidates = [dict(c) for c in all_candidates]
+    for c in fb_candidates:
+        p = float(c["est_prob"])
+        ev_ratio = max(float(c["expected_value"]) / 100.0, 0.20)
+        strict_boost = 1.35 if c["meets_strict"] else (1.16 if c["expected_value"] >= 100.0 else 1.0)
+        anchor_boost = (
+            1.22
+            if (c.get("pairs_solid_and_value") or c.get("pairs_anchor_and_rel"))
+            else (1.12 if c["has_solid_anchor"] else 1.0)
+        ) * _score_candidate_axis_synergy(c)
+        rel_utility = (ev_ratio ** 3.2) * (p ** 0.32) * anchor_boost * strict_boost
+        c["utility"] = rel_utility
+        c["kelly_frac"] = max(0.006, rel_utility * 0.14)
+
+    fb_sorted = sorted(
+        fb_candidates,
+        key=lambda x: (x["utility"], x["expected_value"], x["est_prob"]),
+        reverse=True,
+    )
+
+    total_kelly_demand = sum(
+        max(0.0, ((c["expected_value"] / 100.0) - 1.0) / max(c["est_odds"] - 1.0, 0.05)) * kelly_fraction
+        for c in strict_candidates
+        if not c.get("is_must_buy")
+    )
+    strict_best_ev = max((c["expected_value"] for c in strict_candidates if not c.get("is_must_buy")), default=0.0)
 
     use_fallback_mode = False
     fallback_reason_code = ""
-    selected: List[Dict[str, Any]] = []
-    stakes: List[int] = []
-    horse_exposure: Dict[int, int] = {i: 0 for i in range(n)}
-    horse_ticket_cnt: Dict[int, int] = {i: 0 for i in range(n)}
-    spent = 0
-    ticket_caps: List[int] = []
-
     if not strict_candidates:
         use_fallback_mode = True
         fallback_reason_code = "below_min_ev"
     elif total_kelly_demand < 0.012 or strict_best_ev < max(101.5, min_ev_pct - 3.0):
         use_fallback_mode = True
         fallback_reason_code = "thin_edge"
-    else:
+
+    if not use_fallback_mode:
         strict_sorted = sorted(strict_candidates, key=lambda x: x["utility"], reverse=True)
-        selected, stakes, horse_exposure, horse_ticket_cnt, spent, ticket_caps = _allocate_portfolio(
-            strict_sorted, max_tickets
+        selected, stakes, horse_exposure, horse_ticket_cnt, spent, ticket_caps = _allocate_exact_budget(
+            strict_sorted, max_tickets, fb_sorted + scored_backups
         )
-        if spent < 300 or not any(s > 0 for s in stakes):
-            use_fallback_mode = True
-            fallback_reason_code = "constraint_shortfall"
-
-    # Step B: 基準未達・薄エッジ時も買い目を0点（見送り）にせず、モデル評価×相対EV効率上位から厳選提案を生成
-    if use_fallback_mode:
-        fb_candidates = [dict(c) for c in all_candidates]
-        for c in fb_candidates:
-            p = float(c["est_prob"])
-            ev_ratio = max(float(c["expected_value"]) / 100.0, 0.20)
-            strict_boost = 1.35 if c["meets_strict"] else (1.16 if c["expected_value"] >= 100.0 else 1.0)
-            anchor_boost = (
-                1.22
-                if (c.get("pairs_solid_and_value") or c.get("pairs_anchor_and_rel"))
-                else (1.12 if c["has_solid_anchor"] else 1.0)
-            )
-            # EV <= 100% でもゼロにならず、控除率負けが最小かつ的中安定度の高い上位候補を優先する相対効率スコア
-            rel_utility = (ev_ratio ** 3.2) * (p ** 0.32) * anchor_boost * strict_boost
-            c["utility"] = rel_utility
-            c["kelly_frac"] = max(0.005, rel_utility * 0.14)
-
-        fb_sorted = sorted(
-            fb_candidates,
-            key=lambda x: (x["utility"], x["expected_value"], x["est_prob"]),
-            reverse=True,
+    else:
+        fb_max_tickets = max(5, min(max_tickets, 7))
+        selected, stakes, horse_exposure, horse_ticket_cnt, spent, ticket_caps = _allocate_exact_budget(
+            fb_sorted, fb_max_tickets, scored_backups
         )
-        # 低期待値局面では無駄に点数を広げすぎず厳選（最大6点目安、ただし予算上限制約を満たす範囲で分散）
-        fb_max_tickets = max(4, min(max_tickets, 6))
-        selected, stakes, horse_exposure, horse_ticket_cnt, spent, ticket_caps = _allocate_portfolio(
-            fb_sorted, fb_max_tickets
-        )
-
-        # 極小予算などで万一0円になった場合も最低1点は必ず割り当てる
-        if spent == 0 and selected:
-            for idx_s, c_s in enumerate(selected):
-                if all(horse_exposure[h_i] + 100 <= per_horse_yen_cap[h_i] for h_i in c_s["horses_idx"]):
-                    stakes[idx_s] = 100
-                    spent = 100
-                    for h_i in c_s["horses_idx"]:
-                        horse_exposure[h_i] += 100
-                        horse_ticket_cnt[h_i] += 1
-                    break
 
     final_rows: List[Dict[str, Any]] = []
     duel_mat = model_exotics["duel_pair_multiplier"]
@@ -886,8 +1289,13 @@ def build_ev_and_portfolio(
             od_v = float(c["est_odds"])
             is_rel_pick = bool(ev_v < min_ev_pct or not c.get("meets_strict", False))
 
-            # --- ① なぜその券種を選んだか (ticket_reason & short_reason) ---
-            if ttype == "単勝":
+            is_must_pick = bool(c.get("is_must_buy", False))
+            if is_must_pick:
+                short_r = f"📌 指定必須買い目 (EV {ev_v:.0f}%・的中率{p_pct:.1f}%)"
+                ticket_r = (
+                    f"使用者の必須購入条件に基づき確定採用した買い目です（想定的中率 {p_pct:.2f}% × 想定オッズ {od_v}倍 ＝ 期待値 {ev_v:.1f}%）。"
+                )
+            if not is_must_pick and ttype == "単勝":
                 hi = h_idxs[0]
                 pl_ev_i = float(place_evs[hi])
                 if is_rel_pick:
@@ -902,13 +1310,13 @@ def build_ev_and_portfolio(
                         f"複勝EV（{pl_ev_i:.0f}%・想定{place_odds[hi]:.1f}倍）と比較して単勝EV（{ev_v:.0f}%・単勝{od_v:.1f}倍）の方が高く、"
                         f"推定1着率 {p_pct:.1f}% に対する勝ち切りリターンが優位なため単勝を採用しました。"
                     )
-                else:
+                elif not is_must_pick:
                     short_r = f"単勝EV {ev_v:.0f}%（複勝EV {pl_ev_i:.0f}%より頭妙味優位）"
                     ticket_r = (
                         f"推定1着率 {p_pct:.1f}% × 単勝オッズ {od_v:.1f}倍で期待値 {ev_v:.0f}% と基準（{min_ev_pct:.0f}%）を上回り、"
                         f"市場評価に対する1着期待値エッジが明確なため単勝を選択しました。"
                     )
-            elif ttype == "複勝":
+            elif not is_must_pick and ttype == "複勝":
                 hi = h_idxs[0]
                 w_ev_i = float(win_evs[hi])
                 t3_i = float(final_top3[hi]) * 100.0
@@ -924,13 +1332,13 @@ def build_ev_and_portfolio(
                         f"単勝EV（{w_ev_i:.0f}%）は基準未満ですが、3着内率 {t3_i:.1f}% に対して複勝想定 {od_v:.2f}倍（EV {ev_v:.0f}%）と妙味があり、"
                         f"勝ち切れず2〜3着でも確実に回収できる複勝を優先しました。"
                     )
-                else:
+                elif not is_must_pick:
                     short_r = f"3着内率{t3_i:.0f}%安定・複勝EV {ev_v:.0f}%優先"
                     ticket_r = (
                         f"想定的中率 {p_pct:.1f}% × 想定 {od_v:.2f}倍（EV {ev_v:.0f}%）。連系ワイドよりも相手抜けリスクがなく、"
                         f"ポートフォリオ全体の的中安定度を高める土台として複勝を採用しました。"
                     )
-            elif ttype == "ワイド":
+            elif not is_must_pick and ttype == "ワイド":
                 i0, i1 = h_idxs[0], h_idxs[1]
                 o_q_alt = float(np.clip(0.775 / q_mkt[i0, i1], 1.4, 800.0))
                 _, ev_q_alt = shrink_probability_and_guard_ev(
@@ -954,13 +1362,13 @@ def build_ev_and_portfolio(
                         f"3着内率が高い実力人気軸と市場過小評価の妙味馬の組み合わせです。"
                         f"馬連（想定EV {ev_q_alt:.0f}%）より的中率（{p_pct:.1f}%）が約2.5〜3倍高く、3着滑り込みでも回収できるワイド（想定{od_v:.1f}倍・EV {ev_v:.0f}%）を採用しました{duel_txt}。"
                     )
-                else:
+                elif not is_must_pick:
                     short_r = f"高EV馬同士のヘッジワイド (EV {ev_v:.0f}%)"
                     ticket_r = (
                         f"高期待値馬同士のペアリングで、馬連（想定EV {ev_q_alt:.0f}%）の取りこぼしリスクを抑えるヘッジとして"
                         f"的中率 {p_pct:.1f}%・想定 {od_v:.1f}倍（EV {ev_v:.0f}%）のワイドを選択しました{duel_txt}。"
                     )
-            elif ttype == "馬連":
+            elif not is_must_pick and ttype == "馬連":
                 i0, i1 = h_idxs[0], h_idxs[1]
                 o_w_alt = float(np.clip(0.775 / w_mkt[i0, i1], 1.15, 220.0))
                 _, ev_w_alt = shrink_probability_and_guard_ev(
@@ -972,20 +1380,20 @@ def build_ev_and_portfolio(
                         f"AIの1-2着同時確率（{p_pct:.2f}%）と想定オッズ {od_v:.1f}倍のバランスがレース内で相対上位（EV {ev_v:.0f}% ／ ワイド想定EV {ev_w_alt:.0f}%）のため、"
                         f"リターン効率重視で馬連を採用しました。"
                     )
-                else:
+                elif not is_must_pick:
                     short_r = f"連対力上位ペア・ワイド({ev_w_alt:.0f}%)超え高EV馬連"
                     ticket_r = (
                         f"両馬とも2着内率が高く（1-2着同時確率 {p_pct:.2f}%）、同ペアのワイド想定EV（{ev_w_alt:.0f}%）と比較して"
                         f"馬連オッズ {od_v:.1f}倍（EV {ev_v:.0f}%）の配当効率が優れているため馬連を採用しました。"
                     )
-            else:
+            elif not is_must_pick:
                 if is_rel_pick:
                     short_r = f"AI上位軸＋相対妙味馬の三連複 (EV {ev_v:.0f}%)"
                     ticket_r = (
                         f"3着内率上位馬を中心にレース内で相対EVが高い組み合わせ（想定的中率 {p_pct:.2f}% × 想定 {od_v:.1f}倍 ＝ EV {ev_v:.0f}%）を厳選し、"
                         f"少額でリターン効率を補う三連複として採用しました。"
                     )
-                else:
+                elif not is_must_pick:
                     short_r = f"上位軸＋妙味馬の少額高配当三連複 (EV {ev_v:.0f}%)"
                     ticket_r = (
                         f"3着内率上位の実力馬に市場過小評価馬を絡めた3頭ボックス1点構成です。"
@@ -1006,7 +1414,12 @@ def build_ev_and_portfolio(
             dep_pct = horse_exposure[max_dep_h] / max(budget_100, 1) * 100.0
             cap_pct_h = per_horse_yen_cap[max_dep_h] / max(budget_100, 1) * 100.0
 
-            if hit_horse_caps:
+            if is_must_pick:
+                stake_r = (
+                    f"投資額 {st_yen:,}円（総投資の{sp_pct:.0f}%／予算比{bud_pct:.0f}%）。"
+                    f"使用者の必須購入指定に基づき確定配分しつつ、残り予算と合わせて総投資が指定予算（{budget_100:,}円）ぴったりになるよう調整しています。"
+                )
+            elif hit_horse_caps:
                 ch_lbl, ch_exp, ch_cap = hit_horse_caps[0]
                 ch_cap_pct = ch_cap / max(budget_100, 1) * 100.0
                 stake_r = (
@@ -1017,18 +1430,18 @@ def build_ev_and_portfolio(
                 t_cap_pct = type_cap_ratio.get(ttype, 0.20) * 100.0
                 stake_r = (
                     f"投資額 {st_yen:,}円（総投資の{sp_pct:.0f}%）。評価×安定度スコア上位（{u_rk}位）のため厚めに配分しつつ、"
-                    f"『{ttype}』1点あたりのリスク上限（予算の{t_cap_pct:.0f}%＝{ticket_caps[idx]:,}円）で頭打ち制御しています（軸馬依存度 {dep_pct:.0f}% ≦ 上限{cap_pct_h:.0f}%）。"
+                    f"『{ttype}』のリスクバランスを考慮して配分しています（軸馬依存度 {dep_pct:.0f}% ≦ 上限{cap_pct_h:.0f}%）。"
                 )
             elif use_fallback_mode:
                 stake_r = (
                     f"投資額 {st_yen:,}円（総投資の{sp_pct:.0f}%／予算比{bud_pct:.0f}%）。"
-                    f"相対期待値({ev_v:.0f}%)×的中安定度({p_pct:.2f}%)の効率スコア（優先度{u_rk}位）から配分し、"
+                    f"相対期待値({ev_v:.0f}%)×的中安定度({p_pct:.2f}%)の効率スコア（優先度{u_rk}位）から予算100%消化で配分し、"
                     f"同一馬の最大依存度も予算の {dep_pct:.0f}%（上限{cap_pct_h:.0f}%以内）に分散しています。"
                 )
             else:
                 stake_r = (
                     f"投資額 {st_yen:,}円（総投資の{sp_pct:.0f}%／予算比{bud_pct:.0f}%）。"
-                    f"Fractional Kelly基準で期待値({ev_v:.0f}%)と的中率({p_pct:.2f}%)から最適配分（優先度{u_rk}位）し、"
+                    f"期待値({ev_v:.0f}%)と的中率({p_pct:.2f}%)・軸一貫スコア（優先度{u_rk}位）から予算ぴったりに最適配分し、"
                     f"同一馬の最大依存度も予算の {dep_pct:.0f}%（上限{cap_pct_h:.0f}%以内）に分散しています。"
                 )
 
@@ -1114,6 +1527,11 @@ def build_ev_and_portfolio(
         "bets_df": bets_df,
         "is_pass": False,
         "pass_reason": "",
+        "axis_summary": axis_summary_str,
+        "main_axis_horse_no": int(horse_nos[main_axis_idx]),
+        "main_axis_horse_name": str(horse_names[main_axis_idx]),
+        "sub_axis_horse_no": int(horse_nos[sub_axis_idx]),
+        "sub_axis_horse_name": str(horse_names[sub_axis_idx]),
         "is_low_ev_caution": is_low_ev_caution,
         "recommendation_level": recommendation_level,
         "caution_message": caution_message,
@@ -1121,6 +1539,7 @@ def build_ev_and_portfolio(
         "fallback_mode_used": bool(use_fallback_mode),
         "fallback_reason_code": fallback_reason_code,
         "total_spent": int(spent),
+        "target_budget_100": int(budget_100),
         "max_horse_cap": int(max(per_horse_yen_cap.values())),
         "portfolio_ev_pct": round(portfolio_ev, 1),
         "horse_exposure": exposure_named,

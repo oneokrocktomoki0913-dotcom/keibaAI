@@ -104,6 +104,13 @@ FEATURE_JAPANESE_LABELS: Dict[str, str] = {
     "horse_weight": "馬格(馬体重)",
     "weight_diff": "当日馬体重の増減",
     "weight_diff_pct": "馬体重変動率",
+    "prev1_horse_weight": "前走時の馬体重",
+    "prev1_weight_diff": "前走時の馬体重増減",
+    "prev3_weight_mean": "直近3走の平均馬体重",
+    "past_best_weight": "過去好走時のベスト馬体重",
+    "weight_diff_from_best": "好走ベスト馬体重との差",
+    "abs_weight_diff_from_best": "ベスト馬体重への近似度(仕上がり)",
+    "weight_rebound_score": "前走馬体減からの回復・体調推移",
     "heavy_track_top3_rate": "道悪(稍重〜不良)実績",
     "heavy_aptitude_interaction": "道悪馬場適性マッチ度",
     "prev1_is_g1": "前走GⅠ出走ローテーション",
@@ -884,9 +891,7 @@ class TwoStageGradedModel:
         self._fit_core(feat_df)
         self.train_start_date_ = str(feat_df["race_date"].min())[:10]
         self.train_end_date_ = str(feat_df["race_date"].max())[:10]
-        self.model_version_ = model_version or (
-            f"v_{self.train_end_date_.replace('-', '')}_{datetime.now().strftime('%H%M%S')}"
-        )
+        self.model_version_ = model_version or "keibaAI_0.0.1"
 
         # 校正プロット（Reliability Diagram）データ作成
         calibration_bins: List[Dict[str, Any]] = []
@@ -1005,18 +1010,44 @@ class TwoStageGradedModel:
 
 
 def analyze_race_prediction_errors(
-    pred_df: pd.DataFrame, finish_order_map: Dict[int, int]
+    pred_df: pd.DataFrame,
+    finish_order_map: Dict[int, int],
+    confirmed_results_df: Optional[pd.DataFrame] = None,
 ) -> Tuple[float, float, str, List[Dict[str, Any]]]:
     """
     確定着順と予測結果（および保存済み特徴量スナップショット）を照合し、
     LogLoss・Brier Score・外れた要因（どの特徴量が誤算または激走要因だったか）を自動診断する。
+    ※ 枠順確定前(仮馬番)の予測に対しても confirmed_results_df があれば馬名照合で正確な着順を割り当てる。
     """
+    from db import _clean_horse_name_for_match
+
     df = pred_df.copy()
-    df["actual_finish"] = df["horse_no"].astype(int).map(finish_order_map).fillna(len(df)).astype(int)
+    name_to_pos: Dict[str, int] = {}
+    name_to_real_no: Dict[str, int] = {}
+    if confirmed_results_df is not None and not confirmed_results_df.empty:
+        for _, cr in confirmed_results_df.iterrows():
+            cn = _clean_horse_name_for_match(cr.get("horse_name", ""))
+            if cn and pd.notna(cr.get("finish_pos")):
+                name_to_pos[cn] = int(cr["finish_pos"])
+                name_to_real_no[cn] = int(cr["horse_no"])
+
+    if name_to_pos:
+        clean_nms = df["horse_name"].apply(_clean_horse_name_for_match)
+        mapped_pos = clean_nms.map(name_to_pos)
+        fallback_pos = df["horse_no"].astype(int).map(finish_order_map)
+        df["actual_finish"] = mapped_pos.fillna(fallback_pos).fillna(len(df)).astype(int)
+        df["_disp_no"] = clean_nms.map(name_to_real_no).fillna(df["horse_no"]).astype(int)
+    else:
+        df["actual_finish"] = df["horse_no"].astype(int).map(finish_order_map).fillna(len(df)).astype(int)
+        df["_disp_no"] = df["horse_no"].astype(int)
+
     df["y_win"] = (df["actual_finish"] == 1).astype(int)
+    if df["y_win"].sum() == 0:
+        best_idx = df["actual_finish"].idxmin()
+        df.loc[best_idx, "y_win"] = 1
     p_fin = np.clip(df["final_win_prob"].astype(float).to_numpy(), 1e-5, 1.0 - 1e-5)
 
-    ll = float(log_loss(df["y_win"], p_fin))
+    ll = float(log_loss(df["y_win"], p_fin, labels=[0, 1]))
     bs = float(brier_score_loss(df["y_win"], p_fin))
 
     # 予測順位と実着順の乖離スコア (正=予測以上の激走, 負=予測以下の凡走)
@@ -1030,7 +1061,7 @@ def analyze_race_prediction_errors(
         raw_j = r.get("feature_snapshot_json")
         if raw_j and isinstance(raw_j, str):
             try:
-                 snap_records.append(json.loads(raw_j))
+                snap_records.append(json.loads(raw_j))
             except Exception:
                 snap_records.append({})
         else:
@@ -1042,7 +1073,6 @@ def analyze_race_prediction_errors(
         vals = snap_df[col].to_numpy(dtype=float)
         if np.std(vals) < 1e-6:
             continue
-        # 激走馬が持っていた特徴 / 凡走人気馬に欠けていた特徴の寄与度
         corr = float(np.corrcoef(vals, df["rank_surprise"].to_numpy())[0, 1])
         if np.isnan(corr):
             continue
@@ -1056,19 +1086,19 @@ def analyze_race_prediction_errors(
         )
     factor_impacts = sorted(factor_impacts, key=lambda x: x["abs_impact"], reverse=True)
 
-    # 自然言語での振り返り診断サマリ作成
     notes: List[str] = []
-    winner = df[df["actual_finish"] == 1].iloc[0]
-    top_pred = df[df["pred_rank"] == 1].iloc[0]
+    win_cands = df[df["actual_finish"] == 1]
+    winner = win_cands.iloc[0] if not win_cands.empty else df.sort_values("actual_finish").iloc[0]
+    top_pred = df.sort_values("pred_rank").iloc[0]
 
-    if int(winner["horse_no"]) == int(top_pred["horse_no"]):
+    if str(winner["horse_name"]) == str(top_pred["horse_name"]):
         notes.append(
-            f"✅ 予測1位の {winner['horse_name']}（{int(winner['horse_no'])}番, 推定勝率{winner['final_win_prob']*100:.1f}%）が期待通り1着。"
+            f"✅ 予測1位の {winner['horse_name']}（{int(winner['_disp_no'])}番, 推定勝率{winner['final_win_prob']*100:.1f}%）が期待通り1着。"
         )
     else:
         notes.append(
-            f"📌 1着は予測{int(winner['pred_rank'])}位の {winner['horse_name']}（{int(winner['horse_no'])}番, 単勝{winner['win_odds']:.1f}倍）、"
-            f"予測1位の {top_pred['horse_name']}（{int(top_pred['horse_no'])}番）は{int(top_pred['actual_finish'])}着。"
+            f"📌 1着は予測{int(winner['pred_rank'])}位の {winner['horse_name']}（{int(winner['_disp_no'])}番, 単勝{winner['win_odds']:.1f}倍）、"
+            f"予測1位の {top_pred['horse_name']}（{int(top_pred['_disp_no'])}番）は{int(top_pred['actual_finish'])}着。"
         )
 
     # 激走穴馬（予測6位以下→3着以内）の要因抽出

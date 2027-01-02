@@ -437,7 +437,9 @@ def run_autopilot_tick(db: Optional[KeibaDB] = None, cloud_mode: bool = False) -
             web_res_df, web_info = fetch_full_race_result_by_id(rid, sire_lookup=sire_lkp, force_refresh=True)
             fmap = {int(k): int(v) for k, v in web_info["finish_order_map"].items()}
             if len(fmap) >= 3 and int(web_info["payouts_per_100"].get("win", 0)) > 0:
-                ll_v, bs_v, err_sum, err_fac = analyze_race_prediction_errors(pred_h_df, fmap)
+                ll_v, bs_v, err_sum, err_fac = analyze_race_prediction_errors(
+                    pred_h_df, fmap, confirmed_results_df=web_res_df
+                )
                 settle_res = db.settle_and_register_review(
                     race_id=rid,
                     finish_order_map=fmap,
@@ -475,11 +477,31 @@ def run_autopilot_tick(db: Optional[KeibaDB] = None, cloud_mode: bool = False) -
         try:
             all_hist = db.load_all_results()
             if len(all_hist) >= 100:
+                next_ver = db.next_keiba_ai_version()
                 retrained_mdl = TwoStageGradedModel()
-                wf_rep = retrained_mdl.train_and_validate(all_hist, pure_weight=float(cfg["pure_weight"]))
-                run_id = "RUN_AUTOLEARN_" + uuid.uuid4().hex[:6].upper()
+                wf_rep = retrained_mdl.train_and_validate(
+                    all_hist, pure_weight=float(cfg["pure_weight"]), model_version=next_ver
+                )
+                ver_dir = BASE_DIR / "models" / "versions"
+                ver_dir.mkdir(parents=True, exist_ok=True)
+                ver_file = ver_dir / f"{next_ver}.pkl"
+                retrained_mdl.save(ver_file)
+                db.register_model_version(
+                    version_id=next_ver,
+                    pipeline_key="wf_integrated",
+                    model_file_path=str(ver_file),
+                    train_start_date=str(retrained_mdl.train_start_date_ or ""),
+                    train_end_date=str(retrained_mdl.train_end_date_ or ""),
+                    total_races=wf_rep["total_races"],
+                    graded_races=wf_rep["graded_races"],
+                    eval_logloss=wf_rep["overall_logloss"],
+                    eval_brier=wf_rep["overall_brier"],
+                    eval_roi_pct=wf_rep["overall_roi_pct"],
+                    retrain_trigger="autopilot_auto_retrain",
+                    make_active=True,
+                )
                 db.save_model_run(
-                    run_id=run_id,
+                    run_id=next_ver,
                     total_races=wf_rep["total_races"],
                     graded_races=wf_rep["graded_races"],
                     wf_logloss=wf_rep["overall_logloss"] or np.nan,

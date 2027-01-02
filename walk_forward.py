@@ -550,7 +550,7 @@ def run_walk_forward_update(
         init_train_df = all_df[all_df["race_date"] < first_day].copy()
         validate_strict_prior_history(init_train_df, first_day)
         init_end_d = str(init_train_df["race_date"].max())[:10]
-        init_ver = f"wf_{eff_pipe_key}_{init_end_d.replace('-', '')}_{uuid.uuid4().hex[:6]}"
+        init_ver = db.next_keiba_ai_version()
         init_path = v_dir / f"{init_ver}.pkl"
 
         active_mdl = TwoStageGradedModel()
@@ -996,7 +996,7 @@ def run_walk_forward_update(
                 if (pd.to_datetime(train_upto_d["race_date"]).dt.date > next_day_guard).any():
                     raise ValueError("再学習データに未来日が混入しました。")
 
-                new_ver_id = f"wf_{eff_pipe_key}_{day_str.replace('-', '')}_{uuid.uuid4().hex[:6]}"
+                new_ver_id = db.next_keiba_ai_version(current_model_version=active_version_id)
                 new_ver_path = v_dir / f"{new_ver_id}.pkl"
 
                 new_mdl = TwoStageGradedModel()
@@ -1575,7 +1575,7 @@ def run_iterative_blind_self_training(
         final_mdl._fit_core(full_feat)
         final_mdl.train_start_date_ = str(all_df["race_date"].min())[:10]
         final_mdl.train_end_date_ = str(all_df["race_date"].max())[:10]
-        promoted_version = f"v_selftune_{now_jst().strftime('%Y%m%d_%H%M%S')}"
+        promoted_version = db.next_keiba_ai_version()
         final_mdl.model_version_ = promoted_version
         final_mdl.save(DEFAULT_MODEL_PATH)
 

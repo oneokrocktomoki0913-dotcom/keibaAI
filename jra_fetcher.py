@@ -323,28 +323,30 @@ def _parse_monthly_schedule_html(
 
 def fetch_recent_and_upcoming_jra_races(
     reference_date: Optional[date] = None,
-    include_non_graded_main: bool = False,
+    include_non_graded_main: bool = True,
     full_year_g1: bool = True,
     force_refresh: bool = False,
 ) -> List[Dict[str, Any]]:
     """
-    直近3ヶ月（先月・今月・来月）の全重賞に加え、full_year_g1=True なら年間全GⅠスケジュールを並列取得する。
+    過去約1ヶ月〜今後約2ヶ月（先月・今月・来月・再来月）の全重賞・特別・メイン戦に加え、
+    full_year_g1=True なら年間全GⅠスケジュールを並列取得する。
     """
     ref = reference_date or today_jst()
     months_set: set[Tuple[int, int]] = set()
-    for delta_m in (-1, 0, 1):
+    near_months: set[Tuple[int, int]] = set()
+    for delta_m in (-1, 0, 1, 2):
         y = ref.year
         m = ref.month + delta_m
-        if m <= 0:
+        while m <= 0:
             y -= 1
             m += 12
-        elif m >= 13:
+        while m >= 13:
             y += 1
             m -= 12
         months_set.add((y, m))
+        near_months.add((y, m))
 
     if full_year_g1:
-        # G1が行われる全月（2〜6月、9〜12月）をカバーして年間ビッグG1をいつでも即座に呼び出せるようにする
         for gm in (2, 3, 4, 5, 6, 9, 10, 11, 12):
             months_set.add((ref.year, gm))
             if ref.month >= 11:
@@ -359,14 +361,6 @@ def fetch_recent_and_upcoming_jra_races(
         pass
 
     races_by_id: Dict[str, Dict[str, Any]] = {}
-    near_months = set()
-    for delta_m in (-1, 0, 1):
-        y, m = ref.year, ref.month + delta_m
-        if m <= 0:
-            y, m = y - 1, m + 12
-        elif m >= 13:
-            y, m = y + 1, m - 12
-        near_months.add((y, m))
 
     def _load_one_month(ym: Tuple[int, int]) -> Dict[str, Dict[str, Any]]:
         yr, mo = ym
@@ -377,7 +371,6 @@ def fetch_recent_and_upcoming_jra_races(
             html, yr, mo, ref, regist_ids_on_top, include_non_graded_main=(include_non_graded_main and ym in near_months)
         )
         if ym not in near_months:
-            # 遠い月はG1のみ残す
             parsed = {k: v for k, v in parsed.items() if v["grade"] == "G1"}
         return parsed
 
@@ -389,7 +382,6 @@ def fetch_recent_and_upcoming_jra_races(
             except Exception:
                 continue
 
-    # 地方競馬（NAR）のダートグレード競走（東京大賞典 GI / JpnI / JpnII / JpnIII および検索時の地方重賞）も並列取得して統合
     nar_months: set[Tuple[int, int]] = set(near_months)
     if full_year_g1:
         for nm in range(1, 13):
@@ -421,12 +413,16 @@ def fetch_recent_and_upcoming_jra_races(
     for r_it in results:
         r_it.setdefault("organizer", "地方(NAR)" if _is_nar_race_id(r_it["race_id_12"]) else "中央(JRA)")
         r_it.setdefault("grade_label", r_it["grade"])
-    # G1かつ直近開催を上位にしつつ、直近開催→G1→日程順で並べる
+
     results.sort(
         key=lambda x: (
-            0 if (x["grade"] == "G1" and -14 <= x["days_from_today"] <= 30) else (
-                1 if 0 <= x["days_from_today"] <= 14 else (
-                    2 if x["grade"] == "G1" else 3
+            0 if (x["grade"] == "G1" and 0 <= x["days_from_today"] <= 65) else (
+                1 if (x["grade"] == "G1" and -32 <= x["days_from_today"] < 0) else (
+                    2 if 0 <= x["days_from_today"] <= 14 else (
+                        3 if -14 <= x["days_from_today"] < 0 else (
+                            4 if -32 <= x["days_from_today"] <= 65 else 5
+                        )
+                    )
                 )
             ),
             abs(x["days_from_today"]),
@@ -656,7 +652,7 @@ def search_jra_races_by_name(
 
     pool = fetch_recent_and_upcoming_jra_races(
         reference_date=reference_date,
-        include_non_graded_main=bool(q_raw and not g1_only),
+        include_non_graded_main=not g1_only,
         full_year_g1=True,
         force_refresh=force_refresh,
     )
@@ -664,6 +660,9 @@ def search_jra_races_by_name(
         pool = [r for r in pool if r["grade"] == "G1"]
 
     if not q_raw:
+        if not g1_only:
+            win_pool = [r for r in pool if -32 <= int(r.get("days_from_today", 0)) <= 65]
+            return win_pool if win_pool else pool
         return pool
 
     q_norm = _normalize_query_text(q_raw)
@@ -842,6 +841,14 @@ def _fetch_netkeiba_shutuba_and_odds(
                     except ValueError:
                         pass
 
+            wt_td = tr.select_one("td.Weight")
+            nk_hw_raw = re.sub(r"\s+", "", wt_td.get_text(strip=True)) if wt_td else ""
+            if not re.search(r"\d{3}", nk_hw_raw):
+                nk_hw_raw = ""
+
+            tr_td = tr.select_one("td.Trainer")
+            nk_aff_trainer = re.sub(r"\s+", "・", tr_td.get_text(" ", strip=True).strip()) if tr_td else ""
+
             info_by_horse_id[hid] = {
                 "horse_name": h_name,
                 "jockey": jockey_nm,
@@ -849,6 +856,8 @@ def _fetch_netkeiba_shutuba_and_odds(
                 "impost": impost_val,
                 "win_odds": w_odds,
                 "place_odds_low": p_odds,
+                "horse_weight_raw": nk_hw_raw,
+                "affiliation_trainer": nk_aff_trainer,
                 "odds_source": "JRA公式オッズ" if odds_status in ("result", "middle") else "Netkeiba予想オッズ",
             }
     except Exception:
@@ -1251,6 +1260,9 @@ def fetch_target_shutsuba(
             sire = m_sire.group(1).strip() if m_sire else col5_txt.split()[0]
 
             hw_txt = tds[6].get_text(strip=True)
+            nk_extra_pre = nk_map.get(hid, {})
+            if not re.search(r"\d{3}", hw_txt) and nk_extra_pre.get("horse_weight_raw"):
+                hw_txt = str(nk_extra_pre["horse_weight_raw"])
             has_hw = bool(re.search(r"\d{3}", hw_txt))
             if has_hw:
                 measured_weight_cnt += 1
@@ -1295,7 +1307,7 @@ def fetch_target_shutsuba(
                     "jockey": final_jockey,
                     "jockey_id": final_jockey_id,
                     "trainer": trainer,
-                    "affiliation_trainer": trainer,
+                    "affiliation_trainer": str(nk_extra.get("affiliation_trainer") or trainer),
                     "sire": sire,
                     "horse_weight": hw_txt if has_hw else "480(0)",
                     "is_weight_measured": has_hw,
@@ -2816,34 +2828,106 @@ def fetch_full_race_result_by_id(
     tables = soup.find_all("table")
     payouts: Dict[str, Any] = {"win": 0, "place": {}, "quinella": 0, "wide": {}, "trio": 0}
 
-    # 払戻金テーブル解析 ('3連複' / '三連複' 両表記に対応)
+    # 払戻金テーブル解析 (<br>区切りの複勝3頭・ワイド3組、および複数行分割テーブルの両方に厳密対応)
     valid_bet_headers = ("単勝", "複勝", "枠連", "馬連", "ワイド", "馬単", "3連複", "三連複", "3連単", "三連単")
-    for tb in tables[:3]:
+    for tb in tables:
+        tb_txt = tb.get_text(" ", strip=True)
+        if "単勝" not in tb_txt and "ワイド" not in tb_txt and "三連複" not in tb_txt and "3連複" not in tb_txt:
+            continue
+        if "着順" in tb_txt and "馬名" in tb_txt:
+            continue
         curr_type = ""
         for tr in tb.find_all("tr"):
-            cells = [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
-            if len(cells) >= 3 and cells[0] in valid_bet_headers:
-                curr_type = cells[0]
-                num_str, pay_str = cells[1], cells[2]
-            elif len(cells) >= 2 and curr_type in ("複勝", "ワイド", "単勝", "馬連", "3連複", "三連複"):
-                num_str, pay_str = cells[0], cells[1]
+            raw_cells = tr.find_all(["th", "td"])
+            if len(raw_cells) < 2:
+                continue
+            first_lbl = raw_cells[0].get_text(" ", strip=True)
+            if len(raw_cells) >= 3 and first_lbl in valid_bet_headers:
+                curr_type = first_lbl
+                num_cell, pay_cell = raw_cells[1], raw_cells[2]
+            elif len(raw_cells) >= 2 and first_lbl not in valid_bet_headers and curr_type in ("複勝", "ワイド", "単勝", "馬連", "3連複", "三連複"):
+                num_cell, pay_cell = raw_cells[0], raw_cells[1]
             else:
+                if first_lbl in valid_bet_headers:
+                    curr_type = first_lbl
                 continue
 
-            pay_val = int(re.sub(r"\D", "", pay_str) or "0")
-            if curr_type == "単勝" and pay_val > 0 and payouts["win"] == 0:
-                payouts["win"] = pay_val
-            elif curr_type == "複勝" and num_str.isdigit() and pay_val > 0:
-                payouts["place"][str(int(num_str))] = pay_val
-            elif curr_type == "馬連" and pay_val > 0 and payouts["quinella"] == 0:
-                payouts["quinella"] = pay_val
-            elif curr_type == "ワイド" and pay_val > 0:
-                nums = [int(x) for x in re.findall(r"\d+", num_str)]
-                if len(nums) == 2:
-                    pkey = f"{min(nums)}-{max(nums)}"
-                    payouts["wide"][pkey] = pay_val
-            elif curr_type in ("3連複", "三連複") and pay_val > 0 and payouts["trio"] == 0:
-                payouts["trio"] = pay_val
+            num_lines = [s.strip() for s in num_cell.get_text("\n").splitlines() if s.strip()]
+            pay_lines = [
+                int(re.sub(r"\D", "", s) or "0")
+                for s in pay_cell.get_text("\n").splitlines()
+                if re.sub(r"\D", "", s)
+            ]
+            if not pay_lines:
+                continue
+
+            if curr_type == "単勝" and payouts["win"] == 0 and pay_lines[0] > 0:
+                payouts["win"] = pay_lines[0]
+            elif curr_type == "複勝":
+                num_toks = [int(x) for x in re.findall(r"\d+", " ".join(num_lines))]
+                for h_n, p_v in zip(num_toks, pay_lines):
+                    if p_v > 0:
+                        payouts["place"][str(h_n)] = p_v
+            elif curr_type == "馬連" and payouts["quinella"] == 0 and pay_lines[0] > 0:
+                payouts["quinella"] = pay_lines[0]
+            elif curr_type == "ワイド":
+                if len(num_lines) == len(pay_lines):
+                    for nl, p_v in zip(num_lines, pay_lines):
+                        ns = [int(x) for x in re.findall(r"\d+", nl)]
+                        if len(ns) == 2 and p_v > 0:
+                            payouts["wide"][f"{min(ns)}-{max(ns)}"] = p_v
+                else:
+                    all_ns = [int(x) for x in re.findall(r"\d+", " ".join(num_lines))]
+                    if len(all_ns) >= 2 * len(pay_lines):
+                        for ip, p_v in enumerate(pay_lines):
+                            na, nb = all_ns[2 * ip], all_ns[2 * ip + 1]
+                            if p_v > 0:
+                                payouts["wide"][f"{min(na, nb)}-{max(na, nb)}"] = p_v
+            elif curr_type in ("3連複", "三連複") and payouts["trio"] == 0 and pay_lines[0] > 0:
+                payouts["trio"] = pay_lines[0]
+
+    # Yahoo側で複勝・ワイド等が未取得だった場合は Netkeiba 公式払戻表から自動補完
+    if (payouts["win"] == 0 or not payouts["place"] or not payouts["wide"]):
+        try:
+            nk_res_html = _http_get_text(
+                f"https://race.netkeiba.com/race/result.html?race_id={id12}",
+                ttl_sec=120,
+                force_refresh=force_refresh,
+            )
+            nk_res_soup = BeautifulSoup(nk_res_html, "lxml")
+            for ptb in nk_res_soup.select("table.Payout_Detail_Table"):
+                for ptr in ptb.find_all("tr"):
+                    pth = ptr.find("th")
+                    ptds = ptr.find_all("td")
+                    if not pth or len(ptds) < 2:
+                        continue
+                    bt = pth.get_text(strip=True)
+                    n_lines = [s.strip() for s in ptds[0].get_text("\n").splitlines() if s.strip()]
+                    n_toks = [int(x) for x in re.findall(r"\d+", ptds[0].get_text(" "))]
+                    p_toks = [int(re.sub(r"\D", "", x) or "0") for x in ptds[1].get_text("\n").splitlines() if re.sub(r"\D", "", x)]
+                    if bt == "単勝" and p_toks and payouts["win"] == 0:
+                        payouts["win"] = p_toks[0]
+                    elif bt == "複勝" and p_toks:
+                        for hn_i, pv_i in zip(n_toks, p_toks):
+                            if pv_i > 0:
+                                payouts["place"][str(hn_i)] = pv_i
+                    elif bt == "馬連" and p_toks and payouts["quinella"] == 0:
+                        payouts["quinella"] = p_toks[0]
+                    elif bt == "ワイド" and p_toks:
+                        if len(n_lines) == len(p_toks):
+                            for rl, pv_i in zip(n_lines, p_toks):
+                                ns = [int(x) for x in re.findall(r"\d+", rl)]
+                                if len(ns) == 2 and pv_i > 0:
+                                    payouts["wide"][f"{min(ns)}-{max(ns)}"] = pv_i
+                        elif len(n_toks) >= 2 * len(p_toks):
+                            for ip, pv_i in enumerate(p_toks):
+                                na, nb = n_toks[2 * ip], n_toks[2 * ip + 1]
+                                if pv_i > 0:
+                                    payouts["wide"][f"{min(na, nb)}-{max(na, nb)}"] = pv_i
+                    elif bt in ("3連複", "三連複") and p_toks and payouts["trio"] == 0:
+                        payouts["trio"] = p_toks[0]
+        except Exception:
+            pass
 
     res_tb = None
     for tb in tables:
@@ -3347,6 +3431,401 @@ def fetch_web_track_and_race_intel(
     }
 
 
+def fetch_prerace_weights_and_condition_intel(
+    race_id_12: str,
+    race_name: str,
+    horse_names: List[str],
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    """
+    レース前の第1回馬体重計測（JRA木曜発表の『調教後馬体重』）および当日の追い切り・パドック・気配報道をWebから自動収集する。
+    ※ 厳格に発走前情報（調教後体重・追い切り・パドック・陣営気配）のみを抽出し、着順や払戻などの結果情報は一切参照しない。
+    戻り値:
+      {
+        "training_weights_by_name": { "クロワデュノール": {"weight": 504, "diff_prev": 8, "raw": "504kg(+8)"}, ... },
+        "condition_notes_by_name": { "クロワデュノール": {"pos": ["好調教", "気配良好"], "neg": []}, ... },
+        "source_articles_count": int,
+      }
+    """
+    from db import _clean_horse_name_for_match
+
+    clean_rname = re.sub(r"\(.*?\)", "", str(race_name)).strip()
+    clean_hnames = [(_clean_horse_name_for_match(h), h) for h in horse_names if _clean_horse_name_for_match(h)]
+
+    training_weights: Dict[str, Dict[str, Any]] = {}
+    cond_notes: Dict[str, Dict[str, List[str]]] = {
+        cn: {"pos": [], "neg": []} for cn, _ in clean_hnames
+    }
+    corpus_texts: List[str] = []
+
+    # 1. Google News RSS から『レース名 調教後馬体重』『レース名 追い切り OR パドック OR 気配』の見出し・要約を取得
+    rss_queries = [
+        f'"{clean_rname}" 調教後馬体重',
+        f'"{clean_rname}" 追い切り OR パドック OR 気配 OR 状態',
+    ]
+    art_cnt = 0
+    for rq in rss_queries:
+        enc_q = urllib.parse.quote(rq)
+        rss_url = f"https://news.google.com/rss/search?q={enc_q}&hl=ja&gl=JP&ceid=JP:ja"
+        try:
+            xml_txt = _http_get_text(rss_url, ttl_sec=300, force_refresh=force_refresh)
+            soup = BeautifulSoup(xml_txt, "xml")
+            for it in soup.find_all("item")[:15]:
+                t_s = html_lib.unescape(it.title.get_text(" ", strip=True)) if it.title else ""
+                d_s = html_lib.unescape(BeautifulSoup(it.description.get_text(" ", strip=True), "lxml").get_text(" ", strip=True)) if it.description else ""
+                # 結果記事（「結果」「払戻」「1着」）はリーク防止のため除外
+                if any(res_kw in t_s for res_kw in ("結果・払戻", "払戻金", "優勝は", "制覇！")):
+                    continue
+                combined = f"{t_s} {d_s}".strip()
+                if combined:
+                    corpus_texts.append(combined)
+                    art_cnt += 1
+        except Exception:
+            continue
+
+    # 2. Netkeiba 追い切り・直前情報ページ（公開範囲の評価・コメントテキスト）も確認
+    if not _is_nar_race_id(race_id_12):
+        for sub_ep in ("oikiri.html", "shutuba.html"):
+            try:
+                nk_txt = _http_get_text(
+                    f"https://race.netkeiba.com/race/{sub_ep}?race_id={race_id_12}",
+                    ttl_sec=300,
+                    force_refresh=False,
+                )
+                nk_sp = BeautifulSoup(nk_txt, "lxml")
+                corpus_texts.append(nk_sp.get_text(" ", strip=True)[:12000])
+            except Exception:
+                continue
+
+    full_blob = "\n".join(corpus_texts)
+    pos_keywords = [
+        ("抜群", "動き抜群"),
+        ("絶好", "絶好気配"),
+        ("好気配", "好気配"),
+        ("好調教", "好調教"),
+        ("好仕上", "好仕上がり"),
+        ("順調", "調整順調"),
+        ("パドック推奨", "パドック推奨"),
+        ("A評価", "追い切り高評価"),
+        ("S評価", "追い切り最高評価"),
+        ("力強", "踏み込み力強い"),
+    ]
+    neg_keywords = [
+        ("太め", "太め残り懸念"),
+        ("重め", "馬体重め指摘"),
+        ("入れ込", "入れ込み注意"),
+        ("発汗", "発汗目立つ"),
+        ("テンション", "テンション高め"),
+        ("割引", "状態面割引指摘"),
+        ("不安", "仕上がり不安言及"),
+        ("細め", "馬体細化懸念"),
+    ]
+
+    for cn, orig_nm in clean_hnames:
+        if len(cn) < 2 or cn not in full_blob:
+            continue
+        # 馬名近傍から調教後馬体重 (例: "クロワデュノール 504キロ(+8)" / "クロワデュノールは502kg（前走比+6）") を抽出
+        pat_tw = re.compile(
+            rf"{re.escape(cn)}[^\d\n]{{0,24}}?([3-6]\d{{2}})\s*(?:kg|キロ)?\s*(?:[\(（](?:前走比)?\s*([+\-±]?\d+)\s*(?:kg|キロ)?[\)）])?"
+        )
+        for m_tw in pat_tw.finditer(full_blob):
+            # オッズや距離(1600, 2000等)と誤認しないよう 380〜600kg の範囲に限定
+            w_cand = int(m_tw.group(1))
+            if 380 <= w_cand <= 600:
+                ctx_around = full_blob[max(0, m_tw.start() - 35) : min(len(full_blob), m_tw.end() + 35)]
+                if any(w_tok in ctx_around for w_tok in ("体重", "kg", "キロ", "調教後", "計量", "前走")):
+                    d_raw = m_tw.group(2)
+                    d_val = int(d_raw.replace("±", "0").replace("+", "")) if d_raw else None
+                    disp_tw = f"{w_cand}kg({d_val:+d})" if d_val is not None else f"{w_cand}kg"
+                    training_weights[cn] = {"weight": w_cand, "diff_prev": d_val, "raw": disp_tw}
+                    break
+
+        # 馬名周辺45文字の文脈から当日の好調・懸念シグナルを抽出
+        for m_occ in re.finditer(re.escape(cn), full_blob):
+            snippet = full_blob[max(0, m_occ.start() - 20) : min(len(full_blob), m_occ.end() + 55)]
+            for kw_p, lbl_p in pos_keywords:
+                if kw_p in snippet and lbl_p not in cond_notes[cn]["pos"]:
+                    cond_notes[cn]["pos"].append(lbl_p)
+            for kw_n, lbl_n in neg_keywords:
+                if kw_n in snippet and lbl_n not in cond_notes[cn]["neg"]:
+                    cond_notes[cn]["neg"].append(lbl_n)
+
+    return {
+        "training_weights_by_name": training_weights,
+        "condition_notes_by_name": cond_notes,
+        "source_articles_count": art_cnt,
+    }
+
+
+def evaluate_and_apply_sameday_condition(
+    pure_df: pd.DataFrame,
+    raw_shutsuba_df: pd.DataFrame,
+    past_history_df: pd.DataFrame,
+    main_meta: Dict[str, Any],
+    prerace_cond_intel: Optional[Dict[str, Any]] = None,
+) -> pd.DataFrame:
+    """
+    【馬体重3層チェック（①事前第1回:調教後馬体重 ＋ ②事前第2回:当日発走前馬体重 ＋ ③過去全レース馬体重推移）】
+    および【当日の馬コンディション（輸送距離・ローテ間隔・当日馬場＆天候＆先行Rバイアス適合・直前気配報道）】を統合評価し、
+    1. 出馬表・詳細画面で確認できるコンディション列（condition_badge, weight_check_detail, condition_reason 等）を付与
+    2. 発走前に確定している情報のみから純モデル勝率 pure_win_prob を対数オッズ空間で微調整（最大±0.16 logit、合計1.0再正規化）
+    を行う。
+    """
+    from db import _clean_horse_name_for_match
+    from scipy.special import expit, logit
+
+    if pure_df.empty:
+        return pure_df
+
+    work = pure_df.copy()
+    intel = prerace_cond_intel or {}
+    tw_map: Dict[str, Dict[str, Any]] = intel.get("training_weights_by_name") or {}
+    notes_map: Dict[str, Dict[str, List[str]]] = intel.get("condition_notes_by_name") or {}
+
+    venue = str(main_meta.get("venue") or "")
+    track_cond = str(main_meta.get("track_condition") or "良")
+    is_heavy = track_cond in ("稍重", "重", "不良")
+
+    east_venues = {"東京", "中山", "福島", "新潟", "大井", "川崎", "船橋", "浦和"}
+    west_venues = {"京都", "阪神", "中京", "小倉", "園田", "姫路"}
+
+    raw_by_hno: Dict[int, pd.Series] = {}
+    if raw_shutsuba_df is not None and not raw_shutsuba_df.empty and "horse_no" in raw_shutsuba_df.columns:
+        for _, r_sh in raw_shutsuba_df.iterrows():
+            raw_by_hno[int(r_sh["horse_no"])] = r_sh
+
+    # 過去レース馬体重履歴の集計（馬IDおよび馬名キー両対応）
+    past_wt_by_hid: Dict[str, List[Tuple[str, float, float, int]]] = {}
+    past_wt_by_name: Dict[str, List[Tuple[str, float, float, int]]] = {}
+    if past_history_df is not None and not past_history_df.empty:
+        p_sorted = past_history_df.sort_values("race_date")
+        for _, pr in p_sorted.iterrows():
+            hw_v = pr.get("horse_weight")
+            wd_v = pr.get("weight_diff", 0.0)
+            fp_v = pr.get("finish_pos", 99)
+            try:
+                hw_f = float(hw_v)
+            except (TypeError, ValueError):
+                hw_f, wd_p = _parse_horse_weight_pair(hw_v)
+                if np.isnan(wd_p):
+                    wd_p = 0.0
+                wd_v = wd_p
+            if np.isnan(hw_f) or hw_f < 350.0:
+                continue
+            try:
+                wd_f = float(wd_v) if pd.notna(wd_v) else 0.0
+            except (TypeError, ValueError):
+                wd_f = 0.0
+            fp_i = int(fp_v) if pd.notna(fp_v) else 99
+            entry_t = (str(pr.get("race_date", ""))[:10], hw_f, wd_f, fp_i)
+            hid_k = str(pr.get("horse_id", "")).strip()
+            nm_k = _clean_horse_name_for_match(pr.get("horse_name", ""))
+            if hid_k:
+                past_wt_by_hid.setdefault(hid_k, []).append(entry_t)
+            if nm_k:
+                past_wt_by_name.setdefault(nm_k, []).append(entry_t)
+
+    tw_disps: List[str] = []
+    rd_disps: List[str] = []
+    past_wt_disps: List[str] = []
+    cond_grades: List[str] = []
+    cond_badges: List[str] = []
+    cond_reasons: List[str] = []
+    logit_shifts = np.zeros(len(work), dtype=float)
+
+    for row_idx, (_, hrow) in enumerate(work.iterrows()):
+        hno = int(hrow["horse_no"])
+        hid = str(hrow.get("horse_id", "")).strip()
+        hname = str(hrow.get("horse_name", ""))
+        cn = _clean_horse_name_for_match(hname)
+        r_sh = raw_by_hno.get(hno)
+
+        aff_str = str((r_sh.get("affiliation_trainer") if r_sh is not None else None) or hrow.get("trainer", ""))
+        is_measured = bool(
+            (r_sh.get("is_weight_measured") if r_sh is not None else None)
+            if (r_sh is not None and "is_weight_measured" in r_sh)
+            else main_meta.get("has_measured_weight", False)
+        )
+
+        cur_hw = float(hrow.get("horse_weight", 484.0) or 484.0)
+        cur_wd = float(hrow.get("weight_diff", 0.0) or 0.0)
+
+        # 過去馬体重リスト取得
+        p_list = past_wt_by_hid.get(hid) or past_wt_by_name.get(cn) or []
+        if p_list:
+            all_p_wts = [x[1] for x in p_list]
+            good_p_wts = [x[1] for x in p_list if x[3] <= 3]
+            best_wt = float(np.mean(good_p_wts)) if good_p_wts else float(np.mean(all_p_wts))
+            prev1_wt = float(p_list[-1][1])
+            prev1_wd = float(p_list[-1][2])
+            rec3_wts = [f"{int(round(x[1]))}" for x in p_list[-3:]]
+            past_disp = f"好走ベスト{int(round(best_wt))}kg (近走:{'→'.join(rec3_wts)}kg)"
+            # 当日計測済で増減が0仮置きだった場合は前走実測比で再補正
+            if is_measured and cur_wd == 0.0 and abs(cur_hw - prev1_wt) >= 1.0 and r_sh is not None:
+                raw_w_str = str(r_sh.get("weight_display") or r_sh.get("horse_weight") or "")
+                if "(" not in raw_w_str and "（" not in raw_w_str:
+                    cur_wd = cur_hw - prev1_wt
+        else:
+            best_wt = cur_hw
+            prev1_wt = cur_hw
+            prev1_wd = 0.0
+            past_disp = "過去走体重記録なし（初出走/海外等）"
+
+        # ① 第1回計測: 調教後馬体重（木曜計量）
+        tw_info = tw_map.get(cn)
+        if tw_info:
+            tw_val = float(tw_info["weight"])
+            tw_diff_p = tw_info.get("diff_prev")
+            if tw_diff_p is None and p_list:
+                tw_diff_p = int(round(tw_val - prev1_wt))
+            tw_disp = f"{int(round(tw_val))}kg({int(tw_diff_p):+d})" if tw_diff_p is not None else f"{int(round(tw_val))}kg"
+        else:
+            tw_val = np.nan
+            tw_disp = "未発表/対象外"
+
+        # ② 第2回計測: 当日発走前馬体重
+        if is_measured:
+            rd_disp = f"{int(round(cur_hw))}kg({int(round(cur_wd)):+d})"
+        else:
+            rd_disp = f"未発表(前走{int(round(prev1_wt))}kg)" if p_list else "未発表"
+
+        # --- 当日コンディション総合スコア (-0.16 〜 +0.16 logit) ＆ 根拠メモ生成 ---
+        c_score = 0.0
+        reasons: List[str] = []
+
+        # 長距離輸送チェック（栗東→関東 / 美浦→関西）
+        is_long_transport = bool(
+            ("栗東" in aff_str and venue in east_venues)
+            or ("美浦" in aff_str and venue in west_venues)
+        )
+
+        # (A) 事前2回計測（調教後→当日）および過去好走ベスト体重との照合
+        if not np.isnan(tw_val) and is_measured:
+            trans_delta = cur_hw - tw_val
+            if trans_delta <= -14.0:
+                c_score -= 0.07
+                reasons.append(f"調教後{int(tw_val)}kg→当日{int(cur_hw)}kg({int(trans_delta):+d}kg)と輸送・直前減り大きめ")
+            elif -10.0 <= trans_delta <= -2.0 and abs(cur_hw - best_wt) <= 6.0:
+                c_score += 0.05
+                reasons.append(f"調教後{int(tw_val)}kg→当日{int(cur_hw)}kgと理想的に引き締まりベスト体重圏内")
+            elif trans_delta >= 4.0 and (cur_hw - best_wt) >= 10.0:
+                c_score -= 0.05
+                reasons.append(f"調教後からも減らず好走ベスト比+{int(round(cur_hw - best_wt))}kgで太め残り注意")
+        elif not np.isnan(tw_val) and not is_measured:
+            # 当日体重発表前は調教後体重＋輸送想定から事前診断
+            est_raceday_wt = tw_val - (6.0 if is_long_transport else 2.0)
+            if abs(est_raceday_wt - best_wt) <= 5.0:
+                c_score += 0.03
+                reasons.append(f"調教後{tw_disp}（輸送後想定{int(round(est_raceday_wt))}kgで好走ベスト{int(round(best_wt))}kg圏内）")
+            elif (est_raceday_wt - best_wt) >= 12.0:
+                c_score -= 0.04
+                reasons.append(f"調教後{tw_disp}と余裕残し（当日馬体重の絞り具合に注目）")
+
+        if is_measured and p_list:
+            diff_best = cur_hw - best_wt
+            if abs(diff_best) <= 4.0 and abs(cur_wd) <= 6.0:
+                c_score += 0.04
+                reasons.append(f"好走ベスト体重({int(round(best_wt))}kg)とほぼ一致し馬体充実")
+            elif cur_wd <= -10.0 and is_long_transport:
+                c_score -= 0.07
+                reasons.append(f"長距離輸送で前走比{int(round(cur_wd)):+d}kgの大幅馬体減")
+            elif cur_wd <= -12.0:
+                c_score -= 0.05
+                reasons.append(f"前走比{int(round(cur_wd)):+d}kgの大幅減で細化注意")
+            elif float(hrow.get("is_layoff_over_90d", 0.0)) > 0.5 and cur_wd >= 12.0 and diff_best >= 10.0:
+                c_score -= 0.06
+                reasons.append(f"休養明け前走比+{int(round(cur_wd))}kg（ベスト比+{int(round(diff_best))}kg）で太め残り懸念")
+            elif prev1_wd <= -6.0 and 2.0 <= cur_wd <= 10.0:
+                c_score += 0.04
+                reasons.append(f"前走({int(round(prev1_wd)):+d}kg)の馬体減から+{int(round(cur_wd))}kg回復")
+
+        # (B) ローテーション（叩き2〜3戦目の良化 vs 長期休養明け）
+        days_prev = float(hrow.get("days_since_prev_race", 45.0) or 45.0)
+        if 18.0 <= days_prev <= 49.0 and float(hrow.get("career_runs", 0.0)) >= 2:
+            c_score += 0.025
+            reasons.append(f"中{max(1, int(round(days_prev / 7.0)) - 1)}週の好ローテで状態安定")
+        elif days_prev >= 120.0 and not reasons:
+            c_score -= 0.02
+            reasons.append(f"約{int(round(days_prev / 30.0))}ヶ月ぶり休養明け初戦")
+
+        # (C) 当日の馬場状態・先行Rトラックバイアスとの適合度
+        tb_fit = float(hrow.get("tb_bracket_fit", 0.0) or 0.0) + float(hrow.get("tb_style_fit", 0.0) or 0.0)
+        if int(hrow.get("tb_sample_races", 0) or 0) >= 2:
+            if tb_fit >= 0.045:
+                c_score += 0.04
+                reasons.append("本日の先行R馬場バイアス（枠・脚質）に好適合")
+            elif tb_fit <= -0.045:
+                c_score -= 0.035
+                reasons.append("本日の先行R馬場バイアス（枠・脚質）が逆風")
+
+        if is_heavy:
+            hv_rate = float(hrow.get("heavy_track_top3_rate", 0.20) or 0.20)
+            if hv_rate >= 0.36 and cur_hw >= 486.0:
+                c_score += 0.04
+                reasons.append(f"当日{track_cond}馬場×大型パワー馬・道悪巧者でプラス")
+            elif hv_rate <= 0.13 and float(hrow.get("heavy_track_runs", 0.0) or 0.0) >= 2:
+                c_score -= 0.035
+                reasons.append(f"当日{track_cond}馬場に対する道悪実績に課題")
+
+        # (D) 当日追い切り・パドック・気配報道シグナル
+        h_notes = notes_map.get(cn) or {"pos": [], "neg": []}
+        if h_notes["pos"]:
+            c_score += min(0.05, 0.025 * len(h_notes["pos"]))
+            reasons.append("直前情報: " + "・".join(h_notes["pos"][:2]))
+        if h_notes["neg"]:
+            c_score -= min(0.06, 0.03 * len(h_notes["neg"]))
+            reasons.append("直前注意: " + "・".join(h_notes["neg"][:2]))
+
+        c_score = float(np.clip(c_score, -0.16, 0.16))
+        logit_shifts[row_idx] = c_score
+
+        if c_score >= 0.065:
+            c_grade = "S"
+            c_badge = "🟢 S (絶好調)"
+        elif c_score >= 0.020:
+            c_grade = "A"
+            c_badge = "🟢 A (好調・順調)"
+        elif c_score <= -0.045:
+            c_grade = "C"
+            c_badge = "🟠 C (馬体・当日割引)"
+        else:
+            c_grade = "B"
+            c_badge = "⚪ B (標準・平行線)"
+
+        if not reasons:
+            reasons.append("大きな割引材料なく標準的な出走態勢")
+
+        tw_disps.append(tw_disp)
+        rd_disps.append(rd_disp)
+        past_wt_disps.append(past_disp)
+        cond_grades.append(c_grade)
+        cond_badges.append(c_badge)
+        cond_reasons.append(" ／ ".join(reasons))
+
+    # 純モデル勝率・3着内率へ発走前コンディション対数オッズ微調整を反映（レース内合計=1.0厳密維持）
+    p_orig = np.clip(work["pure_win_prob"].astype(float).to_numpy(), 1e-5, 1.0 - 1e-5)
+    adj_raw = expit(logit(p_orig) + logit_shifts)
+    adj_win = adj_raw / max(float(np.sum(adj_raw)), 1e-9)
+    work["pure_win_prob"] = adj_win
+
+    if "pure_top3_prob" in work.columns:
+        p3_orig = np.clip(work["pure_top3_prob"].astype(float).to_numpy(), 1e-4, 1.0 - 1e-4)
+        adj3_raw = expit(logit(p3_orig) + 0.75 * logit_shifts)
+        t3_target_sum = float(np.sum(p3_orig))
+        if np.sum(adj3_raw) > 0:
+            adj3 = np.clip(adj3_raw * (t3_target_sum / float(np.sum(adj3_raw))), adj_win, 0.96)
+            work["pure_top3_prob"] = adj3
+
+    work["training_weight_disp"] = tw_disps
+    work["raceday_weight_disp"] = rd_disps
+    work["past_weight_profile_disp"] = past_wt_disps
+    work["condition_grade"] = cond_grades
+    work["condition_badge"] = cond_badges
+    work["condition_reason"] = cond_reasons
+    work["condition_logit_shift"] = np.round(logit_shifts, 4)
+    return work
+
+
 def detect_sameday_track_anomalies(
     day_race_cards: List[Dict[str, Any]],
     main_surface: str = "芝",
@@ -3694,6 +4173,7 @@ def sync_full_gameday_pipeline(
     progress_callback: Optional[Callable[[float, str], None]] = None,
     race_meta_hint: Optional[Dict[str, Any]] = None,
     existing_snapshot: Optional[Dict[str, Any]] = None,
+    bet_conditions: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     【ワンクリック最新同期オーケストレーター（差分補完対応）】
@@ -4015,6 +4495,29 @@ def sync_full_gameday_pipeline(
         sameday_preceding_df=tb_feed_df,
     )
     batch_pure = mdl.predict_pure_probabilities(batch_featured)
+
+    # メインレース出走馬の事前2回馬体重（調教後＋当日）＆過去走馬体重＆当日コンディション情報を取得・反映
+    main_rid_norm = str(norm_sh_by_rn[main_rno]["race_id"].iloc[0]) if main_rno in norm_sh_by_rn else main_id12
+    prerace_cond_intel = fetch_prerace_weights_and_condition_intel(
+        race_id_12=main_id12,
+        race_name=str(main_meta.get("race_name", "")),
+        horse_names=main_pkg["shutsuba_raw_df"]["horse_name"].astype(str).tolist(),
+        force_refresh=force_refresh,
+    )
+    main_mask = batch_pure["race_id"] == main_rid_norm
+    if main_mask.any():
+        cond_main_pure = evaluate_and_apply_sameday_condition(
+            pure_df=batch_pure[main_mask].copy(),
+            raw_shutsuba_df=main_pkg["shutsuba_raw_df"],
+            past_history_df=past_only_history,
+            main_meta=main_meta,
+            prerace_cond_intel=prerace_cond_intel,
+        )
+        for col_c in cond_main_pure.columns:
+            if col_c not in batch_pure.columns:
+                batch_pure[col_c] = None
+        batch_pure.loc[main_mask, cond_main_pure.columns] = cond_main_pure.values
+
     batch_integrated = mdl.integrate_with_shin_market(
         batch_pure, pure_weight=pure_weight, odds_mode=odds_mode
     )
@@ -4054,6 +4557,7 @@ def sync_full_gameday_pipeline(
             min_ev_pct=min_ev_pct,
             max_horse_share=max_horse_share,
             allowed_ticket_types=allowed_ticket_types,
+            bet_conditions=(bet_conditions if rn == main_rno else None),
         )
         r_bundle["track_bias_summary"] = extract_track_bias_summary(sub_int)
         if rn == main_rno:
@@ -4266,7 +4770,9 @@ def sync_full_gameday_pipeline(
         main_res_raw, main_res_info = undercard_results[main_rno]
         f_map = {int(k): int(v) for k, v in main_res_info["finish_order_map"].items()}
         saved_pred_df = db.get_race_prediction(main_id12)
-        ll_v, bs_v, err_sum, err_fac = analyze_race_prediction_errors(saved_pred_df, f_map)
+        ll_v, bs_v, err_sum, err_fac = analyze_race_prediction_errors(
+            saved_pred_df, f_map, confirmed_results_df=main_res_raw
+        )
         settle_summary = db.settle_and_register_review(
             race_id=main_id12,
             finish_order_map=f_map,
@@ -4353,6 +4859,7 @@ def recall_and_predict_from_local_db(
     max_horse_share: float = 0.55,
     allowed_ticket_types: Optional[List[str]] = None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
+    bet_conditions: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     外部Webへ一切アクセスせず、過去に予測・学習して自身のDuckDBに蓄積済みの出馬表・過去走・騎手勝鞍データから
@@ -4564,6 +5071,20 @@ def recall_and_predict_from_local_db(
         sameday_preceding_df=tb_feed_df,
     )
     pure_df = mdl.predict_pure_probabilities(featured_df)
+    # DB再利用時も過去全走の馬体重推移・当日測定状況・馬場バイアス適合度からコンディション評価を付与（外部通信なし）
+    cached_cond_intel = fetch_prerace_weights_and_condition_intel(
+        race_id_12=main_id12,
+        race_name=str(main_meta.get("race_name", "")),
+        horse_names=raw_main_sh["horse_name"].astype(str).tolist(),
+        force_refresh=False,
+    ) if snap is not None else None
+    pure_df = evaluate_and_apply_sameday_condition(
+        pure_df=pure_df,
+        raw_shutsuba_df=raw_main_sh,
+        past_history_df=past_only_history,
+        main_meta=main_meta,
+        prerace_cond_intel=cached_cond_intel,
+    )
     integrated_df = mdl.integrate_with_shin_market(
         pure_df, pure_weight=pure_weight, odds_mode=odds_mode
     )
@@ -4573,6 +5094,7 @@ def recall_and_predict_from_local_db(
         min_ev_pct=min_ev_pct,
         max_horse_share=max_horse_share,
         allowed_ticket_types=allowed_ticket_types,
+        bet_conditions=bet_conditions,
     )
     main_bundle["track_bias_summary"] = extract_track_bias_summary(integrated_df)
 
@@ -4609,22 +5131,71 @@ def recall_and_predict_from_local_db(
         pass
 
     existing_rev = db.get_race_review(main_id12)
-    auto_review_result: Optional[Dict[str, Any]] = None
-    if existing_rev is not None:
-        auto_review_result = {
-            "settlement": {},
-            "review": existing_rev,
-            "settled_bets": db.get_race_bets(main_id12),
-            "payouts_per_100": json.loads(existing_rev["payouts_json"]) if existing_rev.get("payouts_json") else {},
-        }
-
-    is_finished = existing_rev is not None or (
-        not full_db_history.empty
-        and (
-            (full_db_history["race_id"].astype(str) == main_id12)
+    id10_chk = main_id12[2:] if main_id12.startswith("20") else main_id12
+    confirmed_db_rows = (
+        full_db_history[
+            full_db_history["race_id"].astype(str).isin([main_id12, id10_chk])
             & full_db_history["finish_pos"].notna()
-        ).any()
+        ].copy()
+        if not full_db_history.empty
+        else pd.DataFrame()
     )
+    is_finished = (existing_rev is not None) or (len(confirmed_db_rows) >= 3)
+
+    # 重要修正: 確定済みレースを再予測・予算変更・条件変更した際は、必ず「今回の新しい推奨買い目」に対して再精算を実行し、
+    # 古い買い目の払戻額や投資額が残って誤表示されるバグを完全に防止する！
+    auto_review_result: Optional[Dict[str, Any]] = None
+    if is_finished:
+        from model import analyze_race_prediction_errors
+
+        payouts_for_settle: Dict[str, Any] = {}
+        if existing_rev is not None and existing_rev.get("payouts_json"):
+            try:
+                payouts_for_settle = json.loads(str(existing_rev["payouts_json"]))
+            except Exception:
+                payouts_for_settle = {}
+
+        f_map_settle: Dict[int, int] = {}
+        if len(confirmed_db_rows) >= 3:
+            f_map_settle = dict(
+                zip(
+                    confirmed_db_rows["horse_no"].astype(int),
+                    confirmed_db_rows["finish_pos"].astype(int),
+                )
+            )
+        elif existing_rev is not None:
+            for pos_i, col_no in ((1, "first_no"), (2, "second_no"), (3, "third_no")):
+                if int(existing_rev.get(col_no) or 0) > 0:
+                    f_map_settle[int(existing_rev[col_no])] = pos_i
+
+        if f_map_settle:
+            saved_pred_now = db.get_race_prediction(main_id12)
+            ll_v, bs_v, err_sum, err_fac = analyze_race_prediction_errors(
+                saved_pred_now,
+                f_map_settle,
+                confirmed_results_df=(confirmed_db_rows if not confirmed_db_rows.empty else None),
+            )
+            settle_summary = db.settle_and_register_review(
+                race_id=main_id12,
+                finish_order_map=f_map_settle,
+                payouts_per_100=payouts_for_settle,
+                error_summary=err_sum,
+                error_factors=err_fac,
+                logloss_val=ll_v,
+                brier_val=bs_v,
+                confirmed_results_df=(confirmed_db_rows if not confirmed_db_rows.empty else None),
+            )
+            updated_rev = db.get_race_review(main_id12)
+            auto_review_result = {
+                "settlement": settle_summary,
+                "review": updated_rev,
+                "settled_bets": db.get_race_bets(main_id12),
+                "payouts_per_100": (
+                    json.loads(updated_rev["payouts_json"])
+                    if (updated_rev and updated_rev.get("payouts_json"))
+                    else payouts_for_settle
+                ),
+            }
     release_schedule = compute_data_release_and_repredict_schedule(
         main_meta=main_meta,
         day_race_cards=day_race_cards,
@@ -4674,6 +5245,7 @@ def smart_sync_or_recall_and_predict(
     progress_callback: Optional[Callable[[float, str], None]] = None,
     race_meta_hint: Optional[Dict[str, Any]] = None,
     prefer_db_only: bool = False,
+    bet_conditions: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     「予測する」ボタン一本化用のスマート自動判定パイプライン。
@@ -4697,7 +5269,7 @@ def smart_sync_or_recall_and_predict(
     existing_rev = db.get_race_review(main_id12)
     has_saved = (snap is not None and not snap["shutsuba_raw_df"].empty) or db.has_saved_race_data(main_id12)
 
-    # 1. パラメータ（予算・期待値基準・モデル比重・オッズモード）変更のみの即時再計算はDB再利用を最優先
+    # 1. パラメータ（予算・期待値基準・モデル比重・オッズモード・必須条件）変更のみの即時再計算はDB再利用を最優先
     if prefer_db_only and has_saved:
         recalled = recall_and_predict_from_local_db(
             main_race_id=main_id12,
@@ -4710,6 +5282,7 @@ def smart_sync_or_recall_and_predict(
             max_horse_share=max_horse_share,
             allowed_ticket_types=allowed_ticket_types,
             progress_callback=progress_callback,
+            bet_conditions=bet_conditions,
         )
         if recalled is not None:
             return recalled
@@ -4730,6 +5303,7 @@ def smart_sync_or_recall_and_predict(
             progress_callback=progress_callback,
             race_meta_hint=race_meta_hint,
             existing_snapshot=None,
+            bet_conditions=bet_conditions,
         )
 
     # 3. DBに既にデータがある場合: 確定済みの過去レースか、または最新化（オッズ・馬体重・馬場等）が不要かを判定
@@ -4757,6 +5331,7 @@ def smart_sync_or_recall_and_predict(
             max_horse_share=max_horse_share,
             allowed_ticket_types=allowed_ticket_types,
             progress_callback=progress_callback,
+            bet_conditions=bet_conditions,
         )
         if recalled is not None:
             return recalled
@@ -4822,6 +5397,7 @@ def smart_sync_or_recall_and_predict(
             max_horse_share=max_horse_share,
             allowed_ticket_types=allowed_ticket_types,
             progress_callback=progress_callback,
+            bet_conditions=bet_conditions,
         )
         if recalled is not None:
             return recalled
@@ -4842,6 +5418,7 @@ def smart_sync_or_recall_and_predict(
             progress_callback=progress_callback,
             race_meta_hint=race_meta_hint,
             existing_snapshot=snap,
+            bet_conditions=bet_conditions,
         )
     except Exception:
         recalled_fb = recall_and_predict_from_local_db(
@@ -4855,6 +5432,7 @@ def smart_sync_or_recall_and_predict(
             max_horse_share=max_horse_share,
             allowed_ticket_types=allowed_ticket_types,
             progress_callback=progress_callback,
+            bet_conditions=bet_conditions,
         )
         if recalled_fb is not None:
             recalled_fb["sync_status_summary"] = "蓄積DBを使用しました（Web最新確認スキップ・保存済みデータを再利用）"

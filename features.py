@@ -44,6 +44,13 @@ STAGE1_BASE_FEATURES: List[str] = [
     "horse_weight",
     "weight_diff",
     "weight_diff_pct",
+    "prev1_horse_weight",
+    "prev1_weight_diff",
+    "prev3_weight_mean",
+    "past_best_weight",
+    "weight_diff_from_best",
+    "abs_weight_diff_from_best",
+    "weight_rebound_score",
     "career_runs",
     "days_since_prev_race",
     "is_layoff_over_90d",
@@ -621,6 +628,49 @@ def build_features(
     )
     df["prev5_race_level_max"] = (
         df[[f"_prev{k}_rlvl" for k in range(1, 6)]].max(axis=1).fillna(df["class_level"] - 0.5)
+    )
+
+    # 馬ごとの過去馬体重プロファイル（前走体重・近3走平均体重・好走時ベスト馬体重からの乖離・回復度）※厳格リーク遮断
+    df = df.copy()
+    valid_hw = df["horse_weight"].where(df["horse_weight"] >= 350.0, np.nan)
+    is_good_hw = valid_mask & (df["finish_pos"] <= 3) & valid_hw.notna()
+    df["_hw_all_cnt"] = (valid_mask & valid_hw.notna()).astype(float)
+    df["_hw_all_sum"] = np.where(valid_mask & valid_hw.notna(), valid_hw.fillna(0.0), 0.0)
+    df["_hw_good_cnt"] = is_good_hw.astype(float)
+    df["_hw_good_sum"] = np.where(is_good_hw, valid_hw.fillna(0.0), 0.0)
+
+    g_hw = df.groupby("horse_id", sort=False)
+    df["prev1_horse_weight"] = g_hw["horse_weight"].shift(1).fillna(df["horse_weight"])
+    df["prev1_weight_diff"] = g_hw["weight_diff"].shift(1).fillna(0.0)
+    hw_s1 = g_hw["horse_weight"].shift(1)
+    hw_s2 = g_hw["horse_weight"].shift(2)
+    hw_s3 = g_hw["horse_weight"].shift(3)
+    df["prev3_weight_mean"] = (
+        pd.concat([hw_s1, hw_s2, hw_s3], axis=1).mean(axis=1).fillna(df["horse_weight"])
+    )
+
+    prior_hw_all_cnt = g_hw["_hw_all_cnt"].cumsum() - df["_hw_all_cnt"]
+    prior_hw_all_sum = g_hw["_hw_all_sum"].cumsum() - df["_hw_all_sum"]
+    prior_hw_good_cnt = g_hw["_hw_good_cnt"].cumsum() - df["_hw_good_cnt"]
+    prior_hw_good_sum = g_hw["_hw_good_sum"].cumsum() - df["_hw_good_sum"]
+
+    prior_mean_hw = np.where(
+        prior_hw_all_cnt > 0.0,
+        prior_hw_all_sum / np.maximum(prior_hw_all_cnt, 1.0),
+        df["horse_weight"],
+    )
+    df["past_best_weight"] = np.where(
+        prior_hw_good_cnt > 0.0,
+        prior_hw_good_sum / np.maximum(prior_hw_good_cnt, 1.0),
+        prior_mean_hw,
+    )
+    df["weight_diff_from_best"] = (df["horse_weight"] - df["past_best_weight"]).clip(-40.0, 40.0)
+    df["abs_weight_diff_from_best"] = np.abs(df["weight_diff_from_best"])
+    # 前走減りすぎ(-6kg以下)からの適正回復(+2〜+10kg)をプラス評価、連続大幅減をマイナス評価
+    df["weight_rebound_score"] = np.where(
+        (df["prev1_weight_diff"] <= -6.0) & (df["weight_diff"] >= 2.0) & (df["weight_diff"] <= 12.0),
+        1.0,
+        np.where((df["prev1_weight_diff"] <= -4.0) & (df["weight_diff"] <= -6.0), -1.0, 0.0),
     )
 
     # 前走間隔・斤量差・重賞特有因子

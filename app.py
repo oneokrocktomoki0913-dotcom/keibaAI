@@ -32,9 +32,11 @@ from jra_fetcher import (
     collect_and_learn_unpredicted_races,
     recall_and_predict_from_local_db,
     search_jra_races_by_name,
+    smart_sync_or_recall_and_predict,
     sync_full_gameday_pipeline,
 )
 from model import DEFAULT_MODEL_PATH, TwoStageGradedModel
+from self_diagnostics import run_self_diagnostics
 from walk_forward import (
     get_walk_forward_evaluation_summary,
     rollback_to_model_version,
@@ -96,18 +98,22 @@ def _format_weight_pair(hw: Any, wd: Any) -> str:
 
 
 def ensure_model_ready(db: KeibaDB) -> TwoStageGradedModel:
-    """モデルやベース学習データが未準備でも裏側で自動準備し、自動再学習で更新されたら即座に再読込する。"""
+    """モデルやベース学習データが未準備でも裏側で自動準備し、常に keibaAI_X.X.X 形式のバージョン名で管理する。"""
     disk_mtime = DEFAULT_MODEL_PATH.stat().st_mtime if DEFAULT_MODEL_PATH.exists() else None
     cached_mdl = st.session_state.get("trained_model")
     cached_mtime = st.session_state.get("trained_model_mtime")
 
     if cached_mdl is not None and (disk_mtime is None or cached_mtime == disk_mtime):
+        db.ensure_active_keiba_ai_version(mdl=cached_mdl, model_path=DEFAULT_MODEL_PATH)
         return cached_mdl
 
     mdl = TwoStageGradedModel.load(DEFAULT_MODEL_PATH)
     if mdl is not None:
+        db.ensure_active_keiba_ai_version(mdl=mdl, model_path=DEFAULT_MODEL_PATH)
         st.session_state["trained_model"] = mdl
-        st.session_state["trained_model_mtime"] = disk_mtime
+        st.session_state["trained_model_mtime"] = (
+            DEFAULT_MODEL_PATH.stat().st_mtime if DEFAULT_MODEL_PATH.exists() else disk_mtime
+        )
         return mdl
 
     hist_df = db.load_all_results()
@@ -116,10 +122,30 @@ def ensure_model_ready(db: KeibaDB) -> TwoStageGradedModel:
         db.import_csv_files(gen_info["history_files"])
         hist_df = db.load_all_results()
 
+    init_ver = db.next_keiba_ai_version()
     new_mdl = TwoStageGradedModel()
-    wf_rep = new_mdl.train_and_validate(hist_df, pure_weight=0.65)
+    wf_rep = new_mdl.train_and_validate(hist_df, pure_weight=0.65, model_version=init_ver)
+    new_mdl.save(DEFAULT_MODEL_PATH)
+    ver_dir = DEFAULT_MODEL_PATH.parent / "versions"
+    ver_dir.mkdir(parents=True, exist_ok=True)
+    ver_p = ver_dir / f"{init_ver}.pkl"
+    new_mdl.save(ver_p)
+    db.register_model_version(
+        version_id=init_ver,
+        pipeline_key="wf_integrated",
+        model_file_path=str(ver_p),
+        train_start_date=str(new_mdl.train_start_date_ or ""),
+        train_end_date=str(new_mdl.train_end_date_ or ""),
+        total_races=wf_rep["total_races"],
+        graded_races=wf_rep["graded_races"],
+        eval_logloss=wf_rep["overall_logloss"],
+        eval_brier=wf_rep["overall_brier"],
+        eval_roi_pct=wf_rep["overall_roi_pct"],
+        retrain_trigger="initial_auto_setup",
+        make_active=True,
+    )
     db.save_model_run(
-        run_id="RUN_AUTO_" + uuid.uuid4().hex[:6].upper(),
+        run_id=init_ver,
         total_races=wf_rep["total_races"],
         graded_races=wf_rep["graded_races"],
         wf_logloss=wf_rep["overall_logloss"] or np.nan,
@@ -364,8 +390,8 @@ def render_tab_predict(db: KeibaDB) -> None:
     top_k2.metric("DB保存済レース（即時呼出）", f"{len(pred_races_df):,} R")
     top_k2.caption("再予測時はWeb取得せず約0.5秒で呼び起こし")
 
-    top_k3.metric("現在有効なAIモデル", str(active_mdl.model_version_ or "2段階LightGBM"))
-    top_k3.caption(f"学習期間: 〜 `{active_mdl.train_end_date_ or '-'}`")
+    top_k3.metric("現在有効なAIモデル", str(active_mdl.model_version_ or "keibaAI_0.0.1"))
+    top_k3.caption(f"学習期間: 〜 `{active_mdl.train_end_date_ or '-'}` （更新ごとにバージョン自動上昇）")
 
     if not saved_st_df.empty:
         best_st_rows = saved_st_df[saved_st_df["adopted_as_best"]]
@@ -377,23 +403,23 @@ def render_tab_predict(db: KeibaDB) -> None:
         top_k4.caption("下の反復トレーニングボタンで精度検証")
 
     # -----------------------------------------------------------------
-    # レース選択バー（初期ロード時はローカルDB日程キャッシュ＆保存済レースから即表示し、通信待ちゼロ！）
+    # レース選択バー（過去1ヶ月〜今後2ヶ月の全グレード日程を表示し、初期選択はGⅠを優先！）
     # -----------------------------------------------------------------
     with st.container(border=True):
-        st.markdown("##### 🎯 予測したいレースを選択してから予測ボタンを押してください")
+        st.markdown("##### 🎯 予測したいレースを選択し、予算や買いたい馬券条件を指定して『予測する』を押してください")
         c_p, c_q, c_f, c_sched_btn = st.columns([1.25, 1.65, 0.75, 0.95], vertical_alignment="bottom")
         with c_p:
             preset = st.selectbox(
-                "🌟 主要GⅠ・地方交流GⅠから選ぶ",
-                options=["（蓄積済・直近重賞・年間GⅠから選択）"] + BIG_G1_PRESETS,
+                "🌟 主要GⅠ・地方交流GⅠクイック選択",
+                options=["（過去1ヶ月〜今後2ヶ月：全グレード一覧・GⅠ初期優先）"] + BIG_G1_PRESETS,
                 index=0,
             )
         with c_q:
             init_q = "" if preset.startswith("（") else preset
             race_q = st.text_input(
-                "🔍 レース名・開催場・12桁IDで検索（空欄で一覧）",
+                "🔍 レース名・開催場・12桁IDで検索（空欄で過去1ヶ月〜今後2ヶ月一覧）",
                 value=init_q,
-                placeholder="例: 東京大賞典, 有馬記念, 中山金杯, 202644122909 …",
+                placeholder="例: 東京大賞典, 有馬記念, 中山金杯, フェブラリーS …",
             )
         with c_f:
             g1_only = st.checkbox("GⅠ / JpnⅠのみ", value=bool(not preset.startswith("（")))
@@ -401,10 +427,11 @@ def render_tab_predict(db: KeibaDB) -> None:
             refresh_web_sched = st.button("🌐 最新日程をWeb取得", width="stretch")
 
         if refresh_web_sched:
-            with st.spinner("中央JRA・地方NARの最新レース日程をWebから取得してDBキャッシュを更新中..."):
+            with st.spinner("過去1ヶ月〜今後2ヶ月の中央JRA・地方NAR全重賞・特別日程をWebから取得して更新中..."):
                 try:
                     web_all = cached_search_races("", g1_only=False)
                     db.save_race_schedule_cache(web_all)
+                    st.session_state["_sched_3m_synced"] = True
                     st.toast(f"最新レース日程 {len(web_all)} 件を更新しました")
                 except Exception as e_sc:
                     st.warning(f"Web日程更新に失敗したためDBキャッシュを表示します: {e_sc}")
@@ -413,7 +440,8 @@ def render_tab_predict(db: KeibaDB) -> None:
         if not candidates and g1_only:
             candidates = db.get_local_race_candidates(query=race_q, g1_only=False)
 
-        # ローカルDBに該当キーワードのレースがまだ無い場合のみオンデマンドでWeb日程検索＆キャッシュ保存
+        # G1以外の重賞・特別がまだ日程キャッシュに未収録の場合や検索時に一度だけオンデマンド補完
+        has_non_g1_in_cands = any(c.get("grade") != "G1" for c in candidates)
         if not candidates and race_q.strip():
             try:
                 web_cands = search_jra_races_by_name(query=race_q, g1_only=g1_only, force_refresh=False)
@@ -422,8 +450,8 @@ def render_tab_predict(db: KeibaDB) -> None:
                     candidates = db.get_local_race_candidates(query=race_q, g1_only=False) or web_cands
             except Exception:
                 pass
-        elif not candidates and not race_q.strip():
-            # 初回で日程キャッシュが完全に空の場合のみ一度だけ取得して保存
+        elif (not candidates or (not g1_only and not has_non_g1_in_cands and not st.session_state.get("_sched_3m_synced"))) and not race_q.strip():
+            st.session_state["_sched_3m_synced"] = True
             try:
                 web_init = cached_search_races("", g1_only=False)
                 if web_init:
@@ -435,8 +463,8 @@ def render_tab_predict(db: KeibaDB) -> None:
         cfg = load_autopilot_config()
         target_race = None
         target_id12 = ""
-        trigger_db_recall = False
-        trigger_web_fetch = False
+        trigger_smart_predict = False
+        trigger_param_recalc = False
 
         if not candidates:
             st.warning("該当するレースが見つかりませんでした。『🌐 最新日程をWeb取得』を押すか別のキーワードをお試しください。")
@@ -449,43 +477,143 @@ def render_tab_predict(db: KeibaDB) -> None:
             }
             lbl_list = list(cand_map.keys())
 
-            # 下の保存済みレース一覧からのクイック呼び出し指定があれば選択位置を合わせる
+            # 初期選択は基本G1（今後開催予定の直近G1 → 直近終了G1の順）に合わせつつ、リストには過去1ヶ月〜今後2ヶ月の全レースを収録
             quick_rid = st.session_state.pop("quick_recall_race_id", None)
             default_sel_idx = 0
             if quick_rid:
                 for idx_l, lbl_k in enumerate(lbl_list):
                     if str(cand_map[lbl_k]["race_id_12"]) == str(quick_rid):
                         default_sel_idx = idx_l
-                        trigger_db_recall = True
+                        trigger_smart_predict = True
                         break
+            else:
+                g1_upcoming_idxs = [
+                    i for i, k in enumerate(lbl_list)
+                    if cand_map[k].get("grade") == "G1" and int(cand_map[k].get("days_from_today", 0)) >= 0
+                ]
+                g1_recent_idxs = [
+                    i for i, k in enumerate(lbl_list)
+                    if cand_map[k].get("grade") == "G1"
+                ]
+                if g1_upcoming_idxs:
+                    default_sel_idx = g1_upcoming_idxs[0]
+                elif g1_recent_idxs:
+                    default_sel_idx = g1_recent_idxs[0]
 
-            is_preview_saved = bool(cand_map[lbl_list[default_sel_idx]].get("is_saved_in_db"))
-            sel_col, act_col1, act_col2 = st.columns([2.55, 1.15, 0.95], vertical_alignment="bottom")
+            sel_col, bud_col, act_col = st.columns([2.75, 0.95, 1.05], vertical_alignment="bottom")
             with sel_col:
-                selected_lbl = st.selectbox("🎯 予測するレース", options=lbl_list, index=default_sel_idx)
+                selected_lbl = st.selectbox(
+                    "🎯 予測するレース（過去1ヶ月〜今後2ヶ月・初期選択はGⅠ優先）",
+                    options=lbl_list,
+                    index=default_sel_idx,
+                )
             target_race = cand_map[selected_lbl]
             target_id12 = str(target_race["race_id_12"])
-            is_saved_in_db = bool(target_race.get("is_saved_in_db")) or db.has_saved_race_data(target_id12)
 
-            with act_col1:
-                if is_saved_in_db:
-                    if st.button("⚡ 蓄積DBから即座に呼び出して予測", type="primary", width="stretch"):
-                        trigger_db_recall = True
-                else:
-                    if st.button("🚀 このレースを取得してAI予測", type="primary", width="stretch"):
-                        trigger_web_fetch = True
-            with act_col2:
-                if is_saved_in_db:
-                    if st.button("🌐 Web最新データで再取得", width="stretch"):
-                        trigger_web_fetch = True
-                else:
-                    st.caption("初回予測時に過去走も自動でDB蓄積されます")
+            with bud_col:
+                budget = st.number_input(
+                    "💰 購入予算 (円・100円単位で完全一致配分)",
+                    min_value=500,
+                    max_value=1000000,
+                    value=int(cfg["budget_yen"]),
+                    step=500,
+                )
+            with act_col:
+                if st.button("予測する", type="primary", icon=":material/analytics:", width="stretch"):
+                    trigger_smart_predict = True
 
-        with st.expander("⚙️ 予算・期待値基準・オッズ統合モードを調整する（通常はそのままでOK）", expanded=False):
-            s1, s2, s3, s4, s5 = st.columns([1.0, 1.0, 1.0, 1.0, 1.25])
-            budget = s1.number_input("予算 (円)", 1000, 1000000, int(cfg["budget_yen"]), 1000)
-            min_ev = s2.slider("最低期待値 (%)", 100.0, 135.0, float(cfg["min_ev_pct"]), 1.0)
-            max_horse_pct = s3.slider("1頭投資上限 (%)", 50, 60, int(round(cfg["max_horse_share"] * 100)), 1)
+        # 選択中レースの出走馬が既にDB保存済みなら馬名候補を取得して条件指定しやすくする
+        known_entrant_options: List[str] = []
+        if target_id12:
+            snap_pre = db.get_race_shutsuba_snapshot(target_id12)
+            if snap_pre is not None and not snap_pre["shutsuba_raw_df"].empty:
+                for _, sr_p in snap_pre["shutsuba_raw_df"].sort_values("horse_no").iterrows():
+                    known_entrant_options.append(f"{int(sr_p['horse_no'])}番 {sr_p['horse_name']}")
+            else:
+                pred_pre = db.get_race_prediction(target_id12)
+                if not pred_pre.empty:
+                    for _, pr_p in pred_pre.sort_values("horse_no").iterrows():
+                        known_entrant_options.append(f"{int(pr_p['horse_no'])}番 {pr_p['horse_name']}")
+
+        with st.expander("🎫 買いたい馬券・軸馬・必須条件 ＆ 期待値・オッズ設定を指定する（任意）", expanded=False):
+            st.caption(
+                "💡 『この券種・この買い目は必ず入れたい』『この馬を軸にして軸抜けを防ぎたい』『この馬は消したい』などの条件を指定できます。合計金額は常に上の購入予算ピッタリに配分されます。"
+            )
+            bc1, bc2, bc3 = st.columns([1.35, 1.15, 0.95])
+            all_t_types = ["単勝", "複勝", "ワイド", "馬連", "三連複"]
+            with bc1:
+                allowed_types_sel = st.multiselect(
+                    "使用する券種（選んだ券種のみでポートフォリオを構成）",
+                    options=all_t_types,
+                    default=all_t_types,
+                )
+                if not allowed_types_sel:
+                    allowed_types_sel = all_t_types
+            with bc2:
+                must_types_sel = st.multiselect(
+                    "必ず1点以上含めたい必須券種（任意）",
+                    options=allowed_types_sel,
+                    default=[],
+                )
+            with bc3:
+                single_axis_mode = st.checkbox(
+                    "指定軸馬の1頭軸集中（1頭投資上限を自動解除）",
+                    value=False,
+                )
+
+            hc1, hc2 = st.columns(2)
+            with hc1:
+                if known_entrant_options:
+                    axis_picked = st.multiselect(
+                        "軸にしたい馬・必ず絡めたい馬（選択、または下の欄に馬番/馬名入力）",
+                        options=known_entrant_options,
+                        default=[],
+                        key=f"axis_ms_{target_id12}",
+                    )
+                else:
+                    axis_picked = []
+                axis_free_txt = st.text_input(
+                    "軸馬・必須馬の手入力（馬番または馬名・カンマ区切り可）",
+                    value="",
+                    placeholder="例: 5 または フォーエバーヤング",
+                    key=f"axis_txt_{target_id12}",
+                )
+            with hc2:
+                if known_entrant_options:
+                    excl_picked = st.multiselect(
+                        "買い目から除外する消し馬（選択、または下の欄に馬番/馬名入力）",
+                        options=known_entrant_options,
+                        default=[],
+                        key=f"excl_ms_{target_id12}",
+                    )
+                else:
+                    excl_picked = []
+                excl_free_txt = st.text_input(
+                    "除外馬（消し馬）の手入力（馬番または馬名・カンマ区切り可）",
+                    value="",
+                    placeholder="例: 12, 14",
+                    key=f"excl_txt_{target_id12}",
+                )
+
+            st.markdown("**📌 『この馬券だけは絶対買いたい』個別必須買い目の指定（最大2件・空欄ならAI全自動）**")
+            mb_col1, mb_col2, mb_col3, mb_col4, mb_col5, mb_col6 = st.columns([0.85, 1.15, 0.9, 0.85, 1.15, 0.9], vertical_alignment="bottom")
+            with mb_col1:
+                mb1_type = st.selectbox("必須① 券種", options=["（指定なし）"] + all_t_types, index=0, key=f"mb1_t_{target_id12}")
+            with mb_col2:
+                mb1_horses = st.text_input("必須① 馬番または馬名", value="", placeholder="例: 5 または 5-8", key=f"mb1_h_{target_id12}")
+            with mb_col3:
+                mb1_yen = st.number_input("必須① 金額(0=自動)", 0, 1000000, 0, 100, key=f"mb1_y_{target_id12}")
+            with mb_col4:
+                mb2_type = st.selectbox("必須② 券種", options=["（指定なし）"] + all_t_types, index=0, key=f"mb2_t_{target_id12}")
+            with mb_col5:
+                mb2_horses = st.text_input("必須② 馬番または馬名", value="", placeholder="例: 5-8-11", key=f"mb2_h_{target_id12}")
+            with mb_col6:
+                mb2_yen = st.number_input("必須② 金額(0=自動)", 0, 1000000, 0, 100, key=f"mb2_y_{target_id12}")
+
+            st.markdown("---")
+            s2, s3, s4, s5 = st.columns([1.0, 1.0, 1.0, 1.25])
+            min_ev = s2.slider("最低期待値基準 (%)", 100.0, 135.0, float(cfg["min_ev_pct"]), 1.0)
+            max_horse_pct = s3.slider("1頭投資上限 (%)", 50, 100, int(round(cfg["max_horse_share"] * 100)), 5)
             default_pw = float(cfg.get("pure_weight", 0.45))
             if default_pw > 0.60:
                 default_pw = 0.45
@@ -497,25 +625,48 @@ def render_tab_predict(db: KeibaDB) -> None:
             )
             odds_mode_val = "pure" if "不使用" in odds_mode_lbl else "integrated"
 
-    current_state = st.session_state.get("active_gameday_state")
-    cur_params = (int(budget), float(min_ev), int(max_horse_pct), float(pure_w), odds_mode_val)
+    if not candidates:
+        budget = int(cfg["budget_yen"])
 
-    # すでに表示中のレースと同じレースで予算やオッズモードだけ変更した場合は、Web通信せずローカルDBから0.5秒で再計算
+    # 条件辞書の組み立て
+    axis_tokens_all = [x.split("番 ")[0] for x in axis_picked] + ([axis_free_txt.strip()] if axis_free_txt.strip() else [])
+    excl_tokens_all = [x.split("番 ")[0] for x in excl_picked] + ([excl_free_txt.strip()] if excl_free_txt.strip() else [])
+    must_buy_list: List[Dict[str, Any]] = []
+    for m_tp, m_hs, m_yn in ((mb1_type, mb1_horses, mb1_yen), (mb2_type, mb2_horses, mb2_yen)):
+        if not str(m_tp).startswith("（") and str(m_hs).strip():
+            must_buy_list.append({"ticket_type": str(m_tp), "horses": str(m_hs).strip(), "min_stake": int(m_yn)})
+
+    bet_conditions_payload: Dict[str, Any] = {
+        "allowed_ticket_types": list(allowed_types_sel),
+        "must_include_ticket_types": list(must_types_sel),
+        "axis_horses": axis_tokens_all,
+        "exclude_horses": excl_tokens_all,
+        "single_axis_strict": bool(single_axis_mode),
+        "must_buy_tickets": must_buy_list,
+    }
+    cond_sig_str = json.dumps(bet_conditions_payload, ensure_ascii=False, sort_keys=True)
+
+    current_state = st.session_state.get("active_gameday_state")
+    cur_params = (int(budget), float(min_ev), int(max_horse_pct), float(pure_w), odds_mode_val, cond_sig_str)
+
+    # すでに表示中の同一レースで予算・期待値基準・必須条件・オッズモードだけ変更した場合はDB再利用で即座に再計算＆再精算
     if (
-        not trigger_db_recall
-        and not trigger_web_fetch
+        not trigger_smart_predict
         and current_state is not None
         and target_id12
         and current_state.get("selected_race_key") == target_id12
         and current_state.get("params_sig") != cur_params
     ):
-        trigger_db_recall = True
+        trigger_param_recalc = True
 
-    if trigger_db_recall and target_id12:
-        prog = st.progress(0.0, text=f"『{target_race['race_name']}』を自身の蓄積DBから即座に呼び起こして最新AIで推論中...")
+    if (trigger_smart_predict or trigger_param_recalc) and target_id12 and target_race is not None:
+        prog = st.progress(
+            0.0,
+            text=f"『{target_race['race_name']}』の蓄積DB確認・不足データの自動補完とAI予測を実行中...",
+        )
         try:
             active_mdl = ensure_model_ready(db)
-            gstate = recall_and_predict_from_local_db(
+            gstate = smart_sync_or_recall_and_predict(
                 main_race_id=target_id12,
                 db=db,
                 mdl=active_mdl,
@@ -524,38 +675,11 @@ def render_tab_predict(db: KeibaDB) -> None:
                 total_budget=int(budget),
                 min_ev_pct=float(min_ev),
                 max_horse_share=float(max_horse_pct) / 100.0,
-                progress_callback=lambda p, msg: prog.progress(min(max(p, 0.0), 1.0), text=msg),
-            )
-            if gstate is None:
-                # 万一DBにスナップショットが無かった場合は自動でWeb取得へフォールバック
-                trigger_web_fetch = True
-            else:
-                gstate["selected_race_key"] = target_id12
-                gstate["race_id_12"] = str(gstate["main_meta"].get("race_id", target_id12))
-                gstate["params_sig"] = cur_params
-                st.session_state["active_gameday_state"] = gstate
-                current_state = gstate
-            prog.empty()
-        except Exception as err_db:
-            prog.empty()
-            st.error(f"DBからの呼び起こし推論中にエラーが発生しました: {err_db}")
-
-    if trigger_web_fetch and target_id12 and target_race is not None:
-        prog = st.progress(0.0, text=f"『{target_race['race_name']}』の最新情報・過去走・騎手履歴をWebから取得しDBへ蓄積中...")
-        try:
-            active_mdl = ensure_model_ready(db)
-            gstate = sync_full_gameday_pipeline(
-                main_race_id=target_id12,
-                db=db,
-                mdl=active_mdl,
-                pure_weight=float(pure_w),
-                odds_mode=odds_mode_val,
-                total_budget=int(budget),
-                min_ev_pct=float(min_ev),
-                max_horse_share=float(max_horse_pct) / 100.0,
-                force_refresh=True,
+                allowed_ticket_types=list(allowed_types_sel),
                 progress_callback=lambda p, msg: prog.progress(min(max(p, 0.0), 1.0), text=msg),
                 race_meta_hint=target_race,
+                prefer_db_only=bool(trigger_param_recalc and not trigger_smart_predict),
+                bet_conditions=bet_conditions_payload,
             )
             gstate["selected_race_key"] = target_id12
             gstate["race_id_12"] = str(gstate["main_meta"].get("race_id", target_id12))
@@ -565,7 +689,26 @@ def render_tab_predict(db: KeibaDB) -> None:
             prog.empty()
         except Exception as err:
             prog.empty()
-            st.error(f"データ自動取得中にエラーが発生しました: {err}")
+            st.error(f"予測・データ自動取得中にエラーが発生しました: {err}")
+
+    # 実行時のデータ取得挙動（蓄積DB再利用 or 最新データ差分更新 or 新規取得）をコンパクトに表示
+    if current_state is not None:
+        s_mode = str(current_state.get("sync_mode") or "")
+        s_summary = str(current_state.get("sync_status_summary") or "")
+        if not s_summary:
+            s_summary = (
+                "蓄積DBを使用しました"
+                if current_state.get("data_origin") == "local_db_recalled"
+                else "最新データ（オッズ等）を自動取得・更新しました"
+            )
+        if s_mode == "db_reused" or current_state.get("data_origin") == "local_db_recalled":
+            st.caption(f":green-badge[:material/database: 蓄積DB再利用] {s_summary}")
+        elif s_mode == "incremental_updated":
+            st.caption(f":blue-badge[:material/sync: 最新データ自動補完] {s_summary}")
+        elif s_mode == "unreleased":
+            st.caption(f":orange-badge[:material/schedule: 未解禁確認] {s_summary}")
+        else:
+            st.caption(f":blue-badge[:material/cloud_download: 自動取得・DB蓄積] {s_summary}")
 
     # -----------------------------------------------------------------
     # まだレース予測を実行していない初期画面: すぐに豊富な情報（保存済レース・未予測レース学習・自己反復検証・重要ノウハウ）を表示
@@ -775,12 +918,18 @@ def render_tab_predict(db: KeibaDB) -> None:
             if "positive_reasons_summary" in top_df.columns
             else pd.Series(["総合指数上位"] * len(top_df), index=top_df.index)
         )
+        top_cond_col = (
+            top_df["condition_badge"].fillna("⚪ B (標準)")
+            if "condition_badge" in top_df.columns
+            else pd.Series(["⚪ B (標準)"] * len(top_df), index=top_df.index)
+        )
         st.dataframe(
             pd.DataFrame(
                 {
                     "馬番": top_df["horse_no"].astype(int),
                     "馬名": top_df["horse_name"],
                     "騎手": top_df["jockey"],
+                    "当日状態": top_cond_col,
                     "馬体重": top_wt_col,
                     "オッズ": top_df["win_odds"].round(1),
                     "推定勝率": (top_df["final_win_prob"] * 100).round(1).astype(str) + "%",
@@ -795,37 +944,63 @@ def render_tab_predict(db: KeibaDB) -> None:
                 "馬名": st.column_config.TextColumn(pinned=True),
             },
             hide_index=True,
-            alt="AI予測の上位注目馬6頭と勝率・期待値・主要評価根拠",
+            alt="AI予測の上位注目馬6頭と当日コンディション・勝率・期待値・主要評価根拠",
         )
 
     with col_bet:
-        st.markdown("#### 💰 推奨買い目（リスク分散済）")
-        if bundle["is_pass"]:
-            st.warning(f"🛑 **見送り（ケン）推奨**: {bundle['pass_reason']}")
+        rec_lvl = str(bundle.get("recommendation_level") or "推奨（期待値基準クリア）")
+        is_caution = bool(bundle.get("is_low_ev_caution", False))
+        caution_msg = str(bundle.get("caution_message") or bundle.get("pass_reason") or "")
+        rec_badge_md = (
+            f":orange-badge[:material/warning: {rec_lvl}]"
+            if is_caution
+            else f":green-badge[:material/verified: {rec_lvl}]"
+        )
+        st.markdown(f"#### 💰 推奨買い目（軸一貫・予算完全一致） {rec_badge_md}")
+
+        bets_df = bundle["bets_df"]
+        if bets_df.empty:
+            st.warning(caution_msg or "出走頭数不足等のため買い目を生成できませんでした。")
         else:
-            bets_df = bundle["bets_df"]
+            if is_caution and caution_msg:
+                st.warning(caution_msg)
+            axis_sum_txt = str(bundle.get("axis_summary") or "")
+            if axis_sum_txt:
+                st.caption(f"🎯 **軸馬構成（軸抜け防止）**: {axis_sum_txt}")
+            max_ev_disp = float(bundle.get("max_candidate_ev_pct", bets_df["expected_value"].max()))
+            tgt_b100 = int(bundle.get("target_budget_100", (int(budget) // 100) * 100))
             st.caption(
-                f"合計 **{bundle['total_spent']:,}円** （{len(bets_df)}点 ／ 加重期待値 **{bundle['portfolio_ev_pct']:.1f}%** ／ 1頭上限 {max_horse_pct}%以内）"
+                f"合計 **{bundle['total_spent']:,}円** / 指定予算 **{tgt_b100:,}円** "
+                f"（{len(bets_df)}点 ／ 加重期待値 **{bundle['portfolio_ev_pct']:.1f}%** ／ 最大EV **{max_ev_disp:.1f}%**）"
             )
             short_bet_r = (
-                bets_df["short_reason"].fillna("期待値プラス選定")
+                bets_df["short_reason"].fillna("相対評価・効率上位選定")
                 if "short_reason" in bets_df.columns
-                else pd.Series(["期待値プラス選定"] * len(bets_df), index=bets_df.index)
+                else pd.Series(["相対評価・効率上位選定"] * len(bets_df), index=bets_df.index)
             )
+
+            # 確定済みレースでは各買い目の実際の的中・払戻明細をその場で結合して透明化
+            disp_bet_dict: Dict[str, Any] = {
+                "券種": bets_df["ticket_type"],
+                "買い目": bets_df["selection_names"],
+                "的中率": (bets_df["est_prob"] * 100).round(1).astype(str) + "%",
+                "想定オッズ": bets_df["est_odds"],
+                "EV": bets_df["expected_value"].round(0).astype(int).astype(str) + "%",
+                "金額(円)": bets_df["stake"],
+            }
+            if auto_rev is not None and auto_rev.get("settled_bets") is not None and not auto_rev["settled_bets"].empty:
+                sb_df = auto_rev["settled_bets"].reset_index(drop=True)
+                if len(sb_df) == len(bets_df):
+                    disp_bet_dict["精算結果"] = [
+                        f"🎯 的中 (+{int(p_amt or 0):,}円)" if int(h_fl or 0) == 1 else "不的中 (0円)"
+                        for h_fl, p_amt in zip(sb_df["hit_flag"].fillna(0), sb_df["payout_amount"].fillna(0))
+                    ]
+            disp_bet_dict["選定理由要約"] = short_bet_r
+
             st.dataframe(
-                pd.DataFrame(
-                    {
-                        "券種": bets_df["ticket_type"],
-                        "買い目": bets_df["selection_names"],
-                        "的中率": (bets_df["est_prob"] * 100).round(1).astype(str) + "%",
-                        "想定オッズ": bets_df["est_odds"],
-                        "EV": bets_df["expected_value"].round(0).astype(int).astype(str) + "%",
-                        "金額(円)": bets_df["stake"],
-                        "選定理由要約": short_bet_r,
-                    }
-                ),
+                pd.DataFrame(disp_bet_dict),
                 hide_index=True,
-                alt="期待値とリスク分散に基づく推奨買い目一覧と選定要約",
+                alt="軸一貫と予算完全一致に基づく推奨買い目一覧と精算結果・選定要約",
             )
 
     # -----------------------------------------------------------------
@@ -940,9 +1115,11 @@ def render_tab_predict(db: KeibaDB) -> None:
 
         if why_mode in ("両方まとめて見る", "🎫 買い目・資金配分の選択理由", None):
             st.markdown("##### 🎫 提案馬券・資金配分の選択理由（なぜこの券種・なぜこの金額か）")
-            if bundle["is_pass"]:
-                st.warning(f"**見送り（ケン）の根拠**: {bundle['pass_reason']}")
+            if bundle["bets_df"].empty:
+                st.warning(str(bundle.get("caution_message") or bundle.get("pass_reason") or "対象買い目がありません。"))
             else:
+                if bundle.get("is_low_ev_caution") and bundle.get("caution_message"):
+                    st.warning(str(bundle["caution_message"]))
                 b_explain_df = bundle["bets_df"].reset_index(drop=True)
                 b_pick_opts = [-1] + list(range(len(b_explain_df)))
                 picked_b_idx = st.selectbox(
@@ -1041,6 +1218,27 @@ def render_tab_predict(db: KeibaDB) -> None:
         )
     )
 
+    tw_series = (
+        entry_ht["training_weight_disp"].fillna("未発表/対象外")
+        if "training_weight_disp" in entry_ht.columns
+        else pd.Series(["未発表/対象外"] * len(entry_ht), index=entry_ht.index)
+    )
+    past_wt_series = (
+        entry_ht["past_weight_profile_disp"].fillna("-")
+        if "past_weight_profile_disp" in entry_ht.columns
+        else pd.Series(["-"] * len(entry_ht), index=entry_ht.index)
+    )
+    cond_badge_series = (
+        entry_ht["condition_badge"].fillna("⚪ B (標準)")
+        if "condition_badge" in entry_ht.columns
+        else pd.Series(["⚪ B (標準)"] * len(entry_ht), index=entry_ht.index)
+    )
+    cond_reason_series = (
+        entry_ht["condition_reason"].fillna("-")
+        if "condition_reason" in entry_ht.columns
+        else pd.Series(["-"] * len(entry_ht), index=entry_ht.index)
+    )
+
     st.dataframe(
         pd.DataFrame(
             {
@@ -1051,16 +1249,18 @@ def render_tab_predict(db: KeibaDB) -> None:
                 "斤量": entry_ht["impost"].round(1),
                 "騎手": entry_ht["jockey"],
                 "所属・厩舎": tr_series,
-                "父（血統）": entry_ht["sire"],
-                "馬体重(増減)": wt_series,
+                "①調教後体重": tw_series,
+                "②当日馬体重(増減)": wt_series,
+                "過去走体重(好走ベスト)": past_wt_series,
+                "当日コンディション": cond_badge_series,
                 "単勝オッズ": entry_ht["win_odds"].round(1),
                 "人気": pop_series.astype(str) + "人気",
                 "AI順位": entry_ht["horse_no"].astype(int).map(ai_rank_map).astype(str) + "位",
                 "最終勝率(%)": (entry_ht["final_win_prob"] * 100).round(1),
                 "3着内率(%)": (entry_ht["final_top3_prob"] * 100).round(1),
-                "適正オッズ": entry_ht["fair_odds"].round(1),
                 "単勝EV(%)": entry_ht["win_ev"].round(1),
                 "妙味判定": entry_ht["divergence_flag"],
+                "当日状態・馬体重診断": cond_reason_series,
             }
         ),
         column_config={
@@ -1068,7 +1268,7 @@ def render_tab_predict(db: KeibaDB) -> None:
             "馬名": st.column_config.TextColumn(pinned=True),
         },
         hide_index=True,
-        alt="全出走馬の馬番・馬名・騎手・馬体重・オッズ・AI予測一覧",
+        alt="全出走馬の事前2回計測馬体重・過去走ベスト馬体重・当日コンディション・オッズ・AI予測一覧",
     )
 
     # -----------------------------------------------------------------
@@ -1982,10 +2182,30 @@ def render_tab_autopilot_and_stats(db: KeibaDB) -> None:
 
         if st.button("🚀 今すぐ全蓄積データでモデルを手動再学習（Walk-Forward検証更新）"):
             with st.spinner("2段階LightGBM再学習中..."):
+                next_ver = db.next_keiba_ai_version()
                 m_new = TwoStageGradedModel()
-                wf = m_new.train_and_validate(db.load_all_results())
+                wf = m_new.train_and_validate(db.load_all_results(), model_version=next_ver)
+                m_new.save(DEFAULT_MODEL_PATH)
+                ver_dir = DEFAULT_MODEL_PATH.parent / "versions"
+                ver_dir.mkdir(parents=True, exist_ok=True)
+                ver_p = ver_dir / f"{next_ver}.pkl"
+                m_new.save(ver_p)
+                db.register_model_version(
+                    version_id=next_ver,
+                    pipeline_key="wf_integrated",
+                    model_file_path=str(ver_p),
+                    train_start_date=str(m_new.train_start_date_ or ""),
+                    train_end_date=str(m_new.train_end_date_ or ""),
+                    total_races=wf["total_races"],
+                    graded_races=wf["graded_races"],
+                    eval_logloss=wf["overall_logloss"],
+                    eval_brier=wf["overall_brier"],
+                    eval_roi_pct=wf["overall_roi_pct"],
+                    retrain_trigger="manual_full_retrain",
+                    make_active=True,
+                )
                 db.save_model_run(
-                    run_id="RUN_MANUAL_" + uuid.uuid4().hex[:6].upper(),
+                    run_id=next_ver,
                     total_races=wf["total_races"],
                     graded_races=wf["graded_races"],
                     wf_logloss=wf["overall_logloss"] or np.nan,
@@ -1997,7 +2217,10 @@ def render_tab_autopilot_and_stats(db: KeibaDB) -> None:
                 st.session_state["trained_model_mtime"] = (
                     DEFAULT_MODEL_PATH.stat().st_mtime if DEFAULT_MODEL_PATH.exists() else None
                 )
-            st.success(f"再学習完了 (Walk-Forward LogLoss: {wf['overall_logloss']}, ROI: {wf['overall_roi_pct']}%)")
+            st.success(
+                f"再学習完了！新モデル **`{next_ver}`** へアップデートしました "
+                f"(Walk-Forward LogLoss: {wf['overall_logloss']}, ROI: {wf['overall_roi_pct']}%)"
+            )
 
         st.markdown("---")
         b_col1, b_col2 = st.columns(2)
@@ -2043,17 +2266,104 @@ def render_tab_autopilot_and_stats(db: KeibaDB) -> None:
                 st.dataframe(err_df, hide_index=True, alt="システムエラー記録ログ")
 
 
+# =====================================================================
+# タブ4: 🩺 セルフ診断・バグチェック（エラー監査・予算/精算/リーク検査・DB自動修復）
+# =====================================================================
+def render_tab_self_diagnostics(db: KeibaDB) -> None:
+    st.subheader("🩺 システム自己診断・バグ／エラーチェッカー")
+    st.caption(
+        "モデルバージョン(`keibaAI_X.X.X`)・予算100%完全一致配分・軸抜け防止・必須条件指定・自動精算の誤的中防止・DB内保存済み精算レコードの整合性・馬体重3層解析・データリーク防止をワンクリックでセルフ点検・自動修復します。"
+    )
+
+    d_col1, d_col2 = st.columns(2)
+    run_diag_only = d_col1.button(
+        "🩺 セルフ診断（バグ・エラーチェック）を実行",
+        icon=":material/fact_check:",
+        width="stretch",
+    )
+    run_diag_repair = d_col2.button(
+        "🔧 自動修復付きでセルフ診断を実行（DB精算ズレ・モデル名等を自動修正）",
+        type="primary",
+        icon=":material/build_circle:",
+        width="stretch",
+    )
+
+    if run_diag_only or run_diag_repair:
+        with st.spinner("全モジュール・精算ロジック・保存済みDBデータの整合性をセルフ診断中..."):
+            diag_res = run_self_diagnostics(
+                db=db,
+                auto_repair=bool(run_diag_repair),
+                allow_web_repair=True,
+            )
+            if run_diag_repair and diag_res.get("repaired_actions"):
+                # 修復後に再検証してPASS移行を確認
+                post_diag = run_self_diagnostics(db=db, auto_repair=False, allow_web_repair=False)
+                post_diag["repaired_actions"] = diag_res["repaired_actions"]
+                diag_res = post_diag
+                st.session_state.pop("trained_model", None)
+            st.session_state["latest_self_diag_report"] = diag_res
+
+    diag_rep = st.session_state.get("latest_self_diag_report")
+    if diag_rep is None:
+        # タブを開いた時点で高速リードオンリー診断を自動表示
+        diag_rep = run_self_diagnostics(db=db, auto_repair=False, allow_web_repair=False)
+        st.session_state["latest_self_diag_report"] = diag_rep
+
+    ov_st = diag_rep["overall_status"]
+    dk1, dk2, dk3, dk4 = st.columns(4)
+    dk1.metric(
+        "総合セルフ診断結果",
+        "正常 (PASS)" if ov_st == "PASS" else ("要確認 (WARN)" if ov_st == "WARN" else "異常検出 (FAIL)"),
+    )
+    dk2.metric("正常クリア項目", f"{diag_rep['pass_count']} 件")
+    dk3.metric("注意・修復可能項目", f"{diag_rep['warn_count']} 件")
+    dk4.metric("エラー項目", f"{diag_rep['fail_count']} 件")
+    st.caption(f"最終診断実行時刻: `{diag_rep['executed_at']}`")
+
+    if diag_rep.get("repaired_actions"):
+        st.success(
+            "🔧 **自動修復を実行しました**:\n"
+            + "\n".join(f"- {act}" for act in diag_rep["repaired_actions"])
+        )
+
+    if ov_st == "PASS":
+        st.success("✅ すべての自己診断チェックに合格しました（構文・モデル採番・予算一致・軸一貫・自動精算・リーク遮断・DB整合性すべて正常）。")
+    elif ov_st == "WARN":
+        st.warning("⚠️ 注意項目があります。上の『🔧 自動修復付きでセルフ診断を実行』を押すと旧データ不整合を自動修正できます。")
+    else:
+        st.error("🚨 異常（FAIL）が検出されました。下の診断詳細テーブルを確認してください。")
+
+    chk_df = diag_rep["checks_df"].copy()
+    chk_df["ステータス"] = chk_df["判定"].map(
+        {"PASS": "🟢 PASS (正常)", "WARN": "🟡 WARN (注意)", "FAIL": "🔴 FAIL (要修正)"}
+    ).fillna(chk_df["判定"])
+    st.dataframe(
+        chk_df[["カテゴリ", "検査項目", "ステータス", "診断詳細"]],
+        hide_index=True,
+        alt="システム各機能のセルフバグ・エラー診断結果一覧",
+    )
+
+
 def main() -> None:
     db = get_db()
     st.title("🏇 JRA・地方GⅠ競馬予測 ＆ 自動学習システム")
 
-    tab1, tab2, tab3 = st.tabs(["🏇 レース予測", "📚 学習済み過去レース", "🤖 自動運転・成績"])
+    tab1, tab2, tab3, tab4 = st.tabs(
+        [
+            "🏇 レース予測",
+            "📚 学習済み過去レース",
+            "🤖 自動運転・成績",
+            "🩺 セルフ診断・バグチェック",
+        ]
+    )
     with tab1:
         render_tab_predict(db)
     with tab2:
         render_tab_learned_history(db)
     with tab3:
         render_tab_autopilot_and_stats(db)
+    with tab4:
+        render_tab_self_diagnostics(db)
 
 
 if __name__ == "__main__":
